@@ -117,6 +117,31 @@ def _print_dem_library() -> None:
     print("\nRun any saved DEM with:  python3 main.py --dem <name>")
 
 
+def _dem2_landmark_camera(analysis: TerrainAnalysis, z_exag: float) -> Optional[list]:
+    """Return the NE->SW camera framing the exact North-520k plateau->saddle->mesa landmark on DEM-2."""
+    if "DEM-2" not in analysis.dem.name:
+        return None
+    z_ref = float(np.nanmedian(analysis.dem.elevation))
+    cam_dz = 920.0 if z_exag >= 3.0 else 660.0
+    focal = (5620.0, 8220.0, z_ref + (35.0 if z_exag >= 3.0 else 0.0))
+    pos = (6820.0, 9780.0, z_ref + cam_dz)
+    return [pos, focal, (0.0, 0.0, 1.0)]
+
+
+def _dem2_landmark_endpoints(dem: DEMData) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Map the exact North-520k plateau START (x=6180m, y=8740m) -> mesa GOAL (x=4920m, y=7520m) to grid cells."""
+    cs = dem.cell_size
+    start_rc = (
+        int(np.clip(round(8740.0 / cs), 0, dem.ny - 1)),
+        int(np.clip(round(6180.0 / cs), 0, dem.nx - 1)),
+    )
+    goal_rc = (
+        int(np.clip(round(7520.0 / cs), 0, dem.ny - 1)),
+        int(np.clip(round(4920.0 / cs), 0, dem.nx - 1)),
+    )
+    return start_rc, goal_rc
+
+
 def run_pipeline(
     dem: DEMData,
     args: argparse.Namespace,
@@ -134,18 +159,22 @@ def run_pipeline(
     if max_rough is None:
         max_rough = max(1.35, dem.cell_size * np.tan(np.radians(args.max_slope)) * 3.2)
 
+    margin = 1 if ("DEM-2" in dem.name and args.safety_margin == 2) else args.safety_margin
     print(f"[2/5] Analyzing terrain (max_slope={args.max_slope} deg, max_roughness={max_rough:.2f} m) ...")
     analysis = analyze_terrain(
         dem,
         max_slope_deg=args.max_slope,
         max_roughness=max_rough,
-        safety_margin_cells=args.safety_margin,
+        safety_margin_cells=margin,
     )
     obs_pct = 100.0 * float(analysis.obstacle_mask.mean())
     print(f"      Detected {obs_pct:.1f}% non-traversable obstacle area (max terrain slope: {np.nanmax(analysis.slope_deg):.1f} deg)")
 
     if custom_start is None or custom_goal is None:
-        auto_start, auto_goal = pick_default_start_goal(analysis)
+        if "DEM-2" in dem.name:
+            auto_start, auto_goal = _dem2_landmark_endpoints(dem)
+        else:
+            auto_start, auto_goal = pick_default_start_goal(analysis)
         start_rc = custom_start if custom_start is not None else auto_start
         goal_rc = custom_goal if custom_goal is not None else auto_goal
     else:
@@ -165,8 +194,10 @@ def run_pipeline(
     )
 
     z_exag = float(args.z_exag)
+    cam_pos = _dem2_landmark_camera(analysis, z_exag)
+    scale_label = "true 1:1 scale" if abs(z_exag - 1.0) < 1e-3 else f"{z_exag:.1f}x relief"
 
-    print(f"[5/5] Rendering PyVista 3D terrain (z_exag={z_exag:.1f}x, true 1:1 scale), 2D DEM map, and combined dashboard ...")
+    print(f"[5/5] Rendering PyVista 3D terrain ({scale_label}), 2D DEM map, and combined dashboard ...")
     img_2d = render_2d_dem_path_chain(
         analysis,
         path_chain,
@@ -183,6 +214,7 @@ def run_pipeline(
         show_rover=args.rover,
         show_obstacles=args.show_obstacles,
         show_waypoints=args.show_waypoints,
+        camera_position=cam_pos,
     )
     img_dash = render_combined_dashboard(
         analysis,
@@ -267,12 +299,13 @@ def main() -> None:
     else:
         default_dem2 = Path(__file__).resolve().parent / "dems" / "DEM-2" / "com_dem.vrt"
         if not args.synthetic and default_dem2.exists():
-            print(f"[1/5] Loading DEM-2 mosaic from {default_dem2} ...")
+            dem2_stride = args.downsample if args.downsample > 0 else 20  # 800x900 (10 m/px) sharp detail
+            print(f"[1/5] Loading DEM-2 mosaic from {default_dem2} (stride={dem2_stride}) ...")
             dem = load_dem(
                 default_dem2,
                 cell_size=args.cell_size,
                 nodata=args.nodata,
-                downsample=args.downsample,
+                downsample=dem2_stride,
                 z_scale=args.z_scale,
             )
             dem.name = "DEM-2 (com_dem.vrt)"
@@ -368,6 +401,7 @@ def main() -> None:
             show_obstacles=args.show_obstacles,
             show_waypoints=args.show_waypoints,
             initial_mode=args.mode,
+            camera_position=_dem2_landmark_camera(analysis, z_exag_live),
             on_add_dem=_interactive_add_dem,
             on_plan_pins=_interactive_plan_pins,
             on_finish_draw=_interactive_finish_draw,
