@@ -1,0 +1,428 @@
+"""A* traversability path planner and ordered Path Chain waypoint generator."""
+
+from __future__ import annotations
+
+import csv
+import heapq
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+
+from terrain_analysis import TerrainAnalysis, sample_elevation
+
+
+@dataclass
+class Waypoint:
+    """Single node in the ordered Path Chain (WP 0 -> WP 1 -> ... -> GOAL)."""
+
+    index: int
+    label: str
+    row: int
+    col: int
+    x: float
+    y: float
+    z: float
+    slope_deg: float
+    cumulative_dist_m: float
+    segment_dist_m: float
+    heading_deg: float
+
+
+@dataclass
+class PathChain:
+    """Complete planned route, ordered waypoints, and terrain-draped 3D curve."""
+
+    grid_cells: np.ndarray        # (M, 2) int array of (row, col)
+    waypoints: list[Waypoint]     # ordered Path Chain nodes
+    dense_xyz: np.ndarray         # (N, 3) float64 terrain-draped polyline (x, y, z)
+    dense_dist: np.ndarray        # (N,) cumulative 3D distance in meters
+    dense_slope_deg: np.ndarray   # (N,) terrain slope along dense path
+    total_distance_m: float
+    elevation_gain_m: float
+    elevation_loss_m: float
+    max_path_slope_deg: float
+    mean_path_slope_deg: float
+
+
+def _nearest_traversable(mask: np.ndarray, rc: tuple[int, int]) -> tuple[int, int]:
+    """If rc is blocked (mask[r, c] == True), snap to the nearest traversable cell."""
+    ny, nx = mask.shape
+    r0 = int(np.clip(rc[0], 0, ny - 1))
+    c0 = int(np.clip(rc[1], 0, nx - 1))
+    if not mask[r0, c0]:
+        return (r0, c0)
+
+    free_r, free_c = np.where(~mask)
+    if len(free_r) == 0:
+        raise RuntimeError("No traversable terrain cells found! Increase max_slope_deg.")
+    d2 = (free_r - r0) ** 2 + (free_c - c0) ** 2
+    idx = int(np.argmin(d2))
+    return (int(free_r[idx]), int(free_c[idx]))
+
+
+def astar_plan(
+    analysis: TerrainAnalysis,
+    start_rc: tuple[int, int],
+    goal_rc: tuple[int, int],
+) -> np.ndarray:
+    """8-connected A* planner on the DEM traversability cost map.
+
+    Returns an (M, 2) array of (row, col) grid indices from start to goal.
+    """
+    cost_map = analysis.cost_map
+    z = analysis.dem.elevation
+    cs = analysis.dem.cell_size
+    ny, nx = cost_map.shape
+
+    blocked = ~np.isfinite(cost_map)
+    start = _nearest_traversable(blocked, start_rc)
+    goal = _nearest_traversable(blocked, goal_rc)
+
+    neighbors = [
+        (-1, 0, cs),
+        (1, 0, cs),
+        (0, -1, cs),
+        (0, 1, cs),
+        (-1, -1, cs * np.sqrt(2.0)),
+        (-1, 1, cs * np.sqrt(2.0)),
+        (1, -1, cs * np.sqrt(2.0)),
+        (1, 1, cs * np.sqrt(2.0)),
+    ]
+
+    g_score = np.full((ny, nx), np.inf, dtype=np.float64)
+    came_from_r = np.full((ny, nx), -1, dtype=np.int32)
+    came_from_c = np.full((ny, nx), -1, dtype=np.int32)
+    closed = np.zeros((ny, nx), dtype=bool)
+
+    g_score[start] = 0.0
+    h0 = np.hypot(goal[0] - start[0], goal[1] - start[1]) * cs
+    open_heap: list[tuple[float, float, int, int]] = [(h0, 0.0, start[0], start[1])]
+
+    gr, gc = goal
+    found = False
+
+    while open_heap:
+        _, curr_g, r, c = heapq.heappop(open_heap)
+        if closed[r, c]:
+            continue
+        closed[r, c] = True
+
+        if r == gr and c == gc:
+            found = True
+            break
+
+        z_curr = z[r, c]
+        for dr, dc, step_xy in neighbors:
+            nr, nc = r + dr, c + dc
+            if nr < 0 or nr >= ny or nc < 0 or nc >= nx or closed[nr, nc]:
+                continue
+            cell_cost = cost_map[nr, nc]
+            if not np.isfinite(cell_cost):
+                continue
+
+            # 3D step distance weighted by average terrain traversability cost
+            dz = z[nr, nc] - z_curr
+            step_3d = float(np.hypot(step_xy, dz))
+            avg_cost = 0.5 * (cost_map[r, c] + cell_cost)
+            tentative_g = curr_g + step_3d * avg_cost
+
+            if tentative_g < g_score[nr, nc]:
+                g_score[nr, nc] = tentative_g
+                came_from_r[nr, nc] = r
+                came_from_c[nr, nc] = c
+                h = float(np.hypot(gr - nr, gc - nc)) * cs
+                heapq.heappush(open_heap, (tentative_g + h, tentative_g, nr, nc))
+
+    if not found:
+        raise RuntimeError(
+            f"No traversable path found from {start} to {goal}. "
+            "Try increasing --max-slope or adjusting start/goal."
+        )
+
+    # Reconstruct path
+    path: list[tuple[int, int]] = []
+    r, c = goal
+    while r != -1 and c != -1:
+        path.append((r, c))
+        if (r, c) == start:
+            break
+        pr, pc = int(came_from_r[r, c]), int(came_from_c[r, c])
+        r, c = pr, pc
+
+    path.reverse()
+    return np.asarray(path, dtype=np.int32)
+
+
+def _segment_clear(blocked: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> bool:
+    """Verify straight line between two (row, col) cells stays obstacle-free."""
+    steps = int(max(abs(p1[0] - p0[0]), abs(p1[1] - p0[1])) * 2) + 1
+    rs = np.round(np.linspace(p0[0], p1[0], steps)).astype(int)
+    cs = np.round(np.linspace(p0[1], p1[1], steps)).astype(int)
+    return not bool(np.any(blocked[rs, cs]))
+
+
+def _simplify_path_chain(
+    grid_cells: np.ndarray,
+    blocked: np.ndarray,
+    epsilon_cells: float = 3.5,
+    max_segment_cells: float = 28.0,
+) -> list[int]:
+    """Obstacle-aware Ramer-Douglas-Peucker simplification returning kept indices."""
+
+    def rdp(i0: int, i1: int) -> list[int]:
+        if i1 <= i0 + 1:
+            return [i0, i1]
+
+        p0 = grid_cells[i0].astype(np.float64)
+        p1 = grid_cells[i1].astype(np.float64)
+        seg = p1 - p0
+        seg_len = float(np.hypot(seg[0], seg[1]))
+
+        # Compute perpendicular distance of intermediate points
+        pts = grid_cells[i0 + 1 : i1].astype(np.float64)
+        if seg_len < 1e-6:
+            dists = np.hypot(pts[:, 0] - p0[0], pts[:, 1] - p0[1])
+        else:
+            cross = np.abs(seg[0] * (pts[:, 1] - p0[1]) - seg[1] * (pts[:, 0] - p0[0]))
+            dists = cross / seg_len
+
+        rel_idx = int(np.argmax(dists))
+        max_dist = float(dists[rel_idx])
+        split_idx = i0 + 1 + rel_idx
+
+        need_split = (
+            max_dist > epsilon_cells
+            or seg_len > max_segment_cells
+            or not _segment_clear(blocked, p0, p1)
+        )
+        if need_split:
+            left = rdp(i0, split_idx)
+            right = rdp(split_idx, i1)
+            return left[:-1] + right
+        return [i0, i1]
+
+    return rdp(0, len(grid_cells) - 1)
+
+
+def _smooth_grid_path(
+    raw_xy: np.ndarray,
+    blocked: np.ndarray,
+    cell_size: float,
+    iterations: int = 35,
+    weight_data: float = 0.08,
+    weight_smooth: float = 0.42,
+) -> np.ndarray:
+    """Obstacle-safe Laplacian/gradient smoothing of the raw A* polyline.
+
+    Produces a smooth, flowing curve that hugs valleys and bends organically
+    around ridges/obstacles while pinning exact START and GOAL endpoints.
+    """
+    pts = raw_xy.astype(np.float64).copy()
+    if len(pts) < 4:
+        return pts
+
+    ny, nx = blocked.shape
+    orig = raw_xy.astype(np.float64)
+
+    for _ in range(iterations):
+        updated = pts.copy()
+        for i in range(1, len(pts) - 1):
+            candidate = (
+                pts[i]
+                + weight_data * (orig[i] - pts[i])
+                + weight_smooth * (pts[i - 1] + pts[i + 1] - 2.0 * pts[i])
+            )
+            c = int(np.clip(round(candidate[0] / cell_size), 0, nx - 1))
+            r = int(np.clip(round(candidate[1] / cell_size), 0, ny - 1))
+            if not blocked[r, c]:
+                updated[i] = candidate
+        pts = updated
+
+    return pts
+
+
+def _resample_catmull_rom(xy: np.ndarray, spacing_m: float = 0.35) -> np.ndarray:
+    """Resample a 2D polyline uniformly along arc length using centripetal Catmull-Rom splines."""
+    if len(xy) < 2:
+        return xy.copy()
+
+    # Subsample slightly first if points are ultra-dense so Catmull-Rom stays ultra-smooth
+    seg_lens = np.hypot(np.diff(xy[:, 0]), np.diff(xy[:, 1]))
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_len = float(cum[-1])
+    if total_len < 1e-6:
+        return xy.copy()
+
+    n_ctrl = max(8, int(round(total_len / 4.0)))
+    ctrl_s = np.linspace(0.0, total_len, n_ctrl)
+    ctrl_x = np.interp(ctrl_s, cum, xy[:, 0])
+    ctrl_y = np.interp(ctrl_s, cum, xy[:, 1])
+    ctrl = np.column_stack([ctrl_x, ctrl_y])
+    ctrl[0] = xy[0]
+    ctrl[-1] = xy[-1]
+
+    # Pad endpoints for Catmull-Rom tangents
+    padded = np.vstack([2.0 * ctrl[0] - ctrl[1], ctrl, 2.0 * ctrl[-1] - ctrl[-2]])
+    out_pts: list[np.ndarray] = []
+
+    for i in range(len(ctrl) - 1):
+        p0, p1, p2, p3 = padded[i], padded[i + 1], padded[i + 2], padded[i + 3]
+        seg_d = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+        n_steps = max(3, int(np.ceil(seg_d / spacing_m)))
+        t = np.linspace(0.0, 1.0, n_steps, endpoint=(i == len(ctrl) - 2))[:, None]
+        t2 = t * t
+        t3 = t2 * t
+        seg = 0.5 * (
+            (2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+        )
+        out_pts.append(seg)
+
+    dense = np.vstack(out_pts)
+    dense[0] = xy[0]
+    dense[-1] = xy[-1]
+    return dense
+
+
+def build_path_chain(
+    analysis: TerrainAnalysis,
+    grid_cells: np.ndarray,
+    epsilon_cells: float = 3.5,
+    max_segment_cells: float = 26.0,
+    resample_spacing_m: float = 0.35,
+) -> PathChain:
+    """Convert raw A* grid cells into an ordered Path Chain + smooth 3D terrain-draped curve."""
+    dem = analysis.dem
+    cs = dem.cell_size
+    blocked = analysis.inflated_mask
+
+    # 1. Simplify into ordered key waypoints (for JSON/CSV robotics export)
+    wp_indices = _simplify_path_chain(
+        grid_cells,
+        blocked=blocked,
+        epsilon_cells=epsilon_cells,
+        max_segment_cells=max_segment_cells,
+    )
+
+    wp_rc = grid_cells[wp_indices]
+    wp_xy = np.column_stack([wp_rc[:, 1] * cs, wp_rc[:, 0] * cs]).astype(np.float64)
+
+    # 2. Smooth the full A* path organically around obstacles and resample via Catmull-Rom
+    raw_xy = np.column_stack([grid_cells[:, 1] * cs, grid_cells[:, 0] * cs]).astype(np.float64)
+    smoothed_xy = _smooth_grid_path(raw_xy, blocked=blocked, cell_size=cs)
+    dense_xy = _resample_catmull_rom(smoothed_xy, spacing_m=resample_spacing_m)
+
+    # Clamp to DEM bounds and bilinearly sample exact surface elevation
+    dense_xy[:, 0] = np.clip(dense_xy[:, 0], 0.0, (dem.nx - 1) * cs)
+    dense_xy[:, 1] = np.clip(dense_xy[:, 1], 0.0, (dem.ny - 1) * cs)
+    dense_z = sample_elevation(dem, dense_xy[:, 0], dense_xy[:, 1])
+    dense_xyz = np.column_stack([dense_xy[:, 0], dense_xy[:, 1], dense_z])
+
+    # Cumulative 3D distance and terrain slope along dense curve
+    diffs = np.diff(dense_xyz, axis=0)
+    step_3d = np.linalg.norm(diffs, axis=1)
+    dense_dist = np.concatenate([[0.0], np.cumsum(step_3d)])
+
+    # Sample local terrain slope at dense path points
+    cols = np.clip(np.round(dense_xy[:, 0] / cs).astype(int), 0, dem.nx - 1)
+    rows = np.clip(np.round(dense_xy[:, 1] / cs).astype(int), 0, dem.ny - 1)
+    dense_slope_deg = analysis.slope_deg[rows, cols]
+
+    # Compute waypoint telemetry
+    waypoints: list[Waypoint] = []
+    cum_dist = 0.0
+    n_wp = len(wp_rc)
+    for idx in range(n_wp):
+        r, c = int(wp_rc[idx, 0]), int(wp_rc[idx, 1])
+        x, y = float(wp_xy[idx, 0]), float(wp_xy[idx, 1])
+        z_val = float(dem.elevation[r, c])
+        slope_val = float(analysis.slope_deg[r, c])
+
+        if idx == 0:
+            seg_dist = 0.0
+        else:
+            prev = waypoints[-1]
+            seg_dist = float(np.sqrt((x - prev.x) ** 2 + (y - prev.y) ** 2 + (z_val - prev.z) ** 2))
+            cum_dist += seg_dist
+
+        if idx < n_wp - 1:
+            dx = float(wp_xy[idx + 1, 0] - x)
+            dy = float(wp_xy[idx + 1, 1] - y)
+            heading = float(np.degrees(np.arctan2(dy, dx)) % 360.0)
+        elif idx > 0:
+            heading = waypoints[-1].heading_deg
+        else:
+            heading = 0.0
+
+        if idx == 0:
+            label = "START"
+        elif idx == n_wp - 1:
+            label = "GOAL"
+        else:
+            label = f"WP {idx}"
+
+        waypoints.append(
+            Waypoint(
+                index=idx,
+                label=label,
+                row=r,
+                col=c,
+                x=round(x, 3),
+                y=round(y, 3),
+                z=round(z_val, 3),
+                slope_deg=round(slope_val, 2),
+                cumulative_dist_m=round(cum_dist, 2),
+                segment_dist_m=round(seg_dist, 2),
+                heading_deg=round(heading, 1),
+            )
+        )
+
+    dz_steps = np.diff(dense_z)
+    elev_gain = float(np.sum(dz_steps[dz_steps > 0]))
+    elev_loss = float(-np.sum(dz_steps[dz_steps < 0]))
+
+    return PathChain(
+        grid_cells=grid_cells,
+        waypoints=waypoints,
+        dense_xyz=dense_xyz,
+        dense_dist=dense_dist,
+        dense_slope_deg=dense_slope_deg,
+        total_distance_m=float(dense_dist[-1]),
+        elevation_gain_m=elev_gain,
+        elevation_loss_m=elev_loss,
+        max_path_slope_deg=float(np.nanmax(dense_slope_deg)),
+        mean_path_slope_deg=float(np.nanmean(dense_slope_deg)),
+    )
+
+
+def export_path_chain(path_chain: PathChain, out_dir: Path) -> tuple[Path, Path]:
+    """Export ordered Path Chain waypoints to JSON and CSV for robotics consumption."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / "path_chain.json"
+    csv_path = out_dir / "path_chain.csv"
+
+    payload = {
+        "summary": {
+            "num_waypoints": len(path_chain.waypoints),
+            "total_distance_m": round(path_chain.total_distance_m, 2),
+            "elevation_gain_m": round(path_chain.elevation_gain_m, 2),
+            "elevation_loss_m": round(path_chain.elevation_loss_m, 2),
+            "max_path_slope_deg": round(path_chain.max_path_slope_deg, 2),
+            "mean_path_slope_deg": round(path_chain.mean_path_slope_deg, 2),
+        },
+        "waypoints": [asdict(wp) for wp in path_chain.waypoints],
+    }
+    json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    fieldnames = list(asdict(path_chain.waypoints[0]).keys())
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for wp in path_chain.waypoints:
+            writer.writerow(asdict(wp))
+
+    return json_path, csv_path
