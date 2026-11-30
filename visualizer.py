@@ -181,18 +181,18 @@ def _add_glowing_path(
 
     # 1. Soft red outer glow halo
     halo = outer_spline.tube(radius=r_outer * 1.32, n_sides=18)
-    actors.append(plotter.add_mesh(halo, color="#d91600", lighting=False, opacity=0.32, pickable=False))
+    actors.append(plotter.add_mesh(halo, color="#d91600", lighting=False, opacity=0.32, pickable=False, reset_camera=False))
 
     # 2. Vivid opaque red-orange body ribbon
     body = outer_spline.tube(radius=r_outer, n_sides=20)
-    actors.append(plotter.add_mesh(body, color="#ff2a00", lighting=False, opacity=1.0, pickable=False))
+    actors.append(plotter.add_mesh(body, color="#ff2a00", lighting=False, opacity=1.0, pickable=False, reset_camera=False))
 
     # 3. Bright glowing yellow core riding cleanly along the top crest of the red-orange tube
     core_pts = base_pts.copy()
     core_pts[:, 2] += r_outer * 0.58
     core_spline = pv.Spline(core_pts, n_points=n_spline)
     core = core_spline.tube(radius=r_core, n_sides=20)
-    actors.append(plotter.add_mesh(core, color="#fff23b", lighting=False, opacity=1.0, pickable=False))
+    actors.append(plotter.add_mesh(core, color="#fff23b", lighting=False, opacity=1.0, pickable=False, reset_camera=False))
     return actors
 
 
@@ -220,9 +220,9 @@ def _add_pin_marker(
     z_pin_top = z_ground + pin_h
     if not top_down_2d:
         pin = pv.Line((x, y, z_ground), (x, y, z_pin_top))
-        actors.append(plotter.add_mesh(pin, color=color, line_width=2.5, pickable=False))
+        actors.append(plotter.add_mesh(pin, color=color, line_width=2.5, pickable=False, reset_camera=False))
     sphere = pv.Sphere(radius=radius, center=(x, y, z_pin_top))
-    actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5, pickable=False))
+    actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5, pickable=False, reset_camera=False))
     lbl_actor = plotter.add_point_labels(
         np.asarray([[x, y, z_pin_top + lbl_lift]]),
         [label],
@@ -231,8 +231,9 @@ def _add_pin_marker(
         fill_shape=True,
         shape_color="#111827",
         shape_opacity=0.84,
-        point_size=0,
+        show_points=False,
         always_visible=True,
+        reset_camera=False,
     )
     actors.append(lbl_actor)
     return actors
@@ -862,16 +863,17 @@ def _build_corner_menu_actors(
     item_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
     if expanded:
         items: list[tuple[str, str, tuple[float, float, float], bool]] = [
-            ("pin", "Drop Pins: START -> GOAL (P)", (0.00, 0.90, 0.46), active_mode == "pin"),
+            ("pin", "Drop Pins: 1st Start -> 2nd End (P)", (0.00, 0.90, 0.46), active_mode == "pin"),
             ("drag", "Freehand Drag-Draw (D)", (1.00, 0.35, 0.05), active_mode == "drag"),
             ("hover", "Hover-Draw Route (H)", (1.00, 0.80, 0.22), active_mode == "hover"),
+            ("orbit", "Orbit / Rotate View (V)", (0.65, 0.55, 0.98), active_mode == "orbit"),
         ]
         if has_add_dem:
             items.append(("add_dem", "+ Add Your Own DEM (O)", (0.22, 0.74, 0.97), False))
         items.append(("save", "Save Route Outputs (S)", (0.78, 0.84, 0.92), False))
         items.append(("clear", "Clear Route & Pins (C)", (0.97, 0.35, 0.38), False))
 
-        mx0, mx1 = 0.765, 0.988
+        mx0, mx1 = 0.745, 0.988
         row_h = 0.048
         pad = 0.008
         top_y = by0 - 0.010
@@ -918,28 +920,36 @@ def launch_interactive_pyvista(
     on_plan_pins: Optional[Callable[[TerrainAnalysis, tuple[int, int], tuple[int, int]], PathChain]] = None,
     on_finish_draw: Optional[Callable[[TerrainAnalysis, np.ndarray], PathChain]] = None,
     on_save_outputs: Optional[Callable[[TerrainAnalysis, PathChain], None]] = None,
-) -> None:
-    """Open an interactive PyVista 3D terrain window with a collapsible top-right 3-dot menu:
-      - Drop Pins (P): Left-click START then GOAL on terrain -> auto-generates A* glowing path (drag orbits)
-      - Drag-Draw (D): Left-drag across terrain to draw your own route live (Middle: pan, Right: zoom, Shift+Left: orbit)
-      - Hover-Draw (H): Click once to start, hover/move cursor across terrain to trace, click again to finish
-      - Add DEM (O): Pick and load any custom DEM file live
-      - Save (S) / Clear (C): Export current route to PNG/JSON/CSV or clear pins & path
+    _show: bool = True,
+) -> Optional[dict]:
+    """Open an interactive PyVista 3D terrain window with a collapsible top-right 3-dot menu.
+
+    Uses `vtkInteractorStyleUser` so touchpad clicks and drags NEVER conflict with VTK's
+    built-in TrackballCamera grab:
+      - Drop Pins (P): 1st click = START pin, 2nd click = GOAL pin -> auto-generates smooth A* path
+      - Drag-Draw (D): Hold & drag across terrain to trace, release anywhere to stop & build route
+      - Hover-Draw (H): 1st click = start tracing, move/hover to draw, 2nd click = stop & build route
+      - Orbit/View (V): Left-drag rotates freely (Right-drag or Shift+Left-drag rotates in ALL modes!)
+      - Middle-drag / Ctrl+Left-drag: Pan  |  Scroll wheel: Zoom
     """
-    from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
+    from vtkmodules.vtkInteractionStyle import vtkInteractorStyleUser
     from vtkmodules.vtkRenderingCore import vtkCellPicker
 
-    plotter = pv.Plotter(window_size=(1440, 900), title="PyVista — DEM 3D Terrain & Route Studio")
+    plotter = pv.Plotter(
+        off_screen=not _show,
+        window_size=(1440, 900),
+        title="PyVista — DEM 3D Terrain & Route Studio",
+    )
     plotter.set_background("#0c1424", top="#1b2b44")
 
     picker = vtkCellPicker()
-    picker.SetTolerance(0.004)
+    picker.SetTolerance(0.008)
     picker.PickFromListOn()
 
     state: dict = {
         "analysis": analysis,
         "path_chain": path_chain,
-        "mode": initial_mode if initial_mode in {"pin", "drag", "hover"} else "pin",
+        "mode": initial_mode if initial_mode in {"pin", "drag", "hover", "orbit"} else "pin",
         "menu_open": False,
         "menu_actors": [],
         "menu_toggle_box": (0.946, 0.932, 0.988, 0.984),
@@ -953,20 +963,23 @@ def launch_interactive_pyvista(
         "hud_title": None,
         "hud_sub": None,
         "pending_start_rc": None,
-        "press_pos": None,
-        "suppress_left_orbit": False,
         "is_dragging": False,
         "is_hovering": False,
+        "cam_rotating": False,
+        "cam_panning": False,
+        "last_mouse_xy": None,
         "stroke_xy": [],
     }
 
     def _mode_title() -> str:
         m = state["mode"]
         if m == "pin":
-            return "Drop Pins Mode  |  Left-click START -> GOAL  |  Drag to orbit"
+            return "Drop Pins Mode (P)  |  1st Click: START  ->  2nd Click: END (Auto Path)  |  Right/Shift-drag: Rotate"
         if m == "drag":
-            return "Drag-Draw Mode  |  LEFT-drag: draw route  |  MIDDLE-drag: pan  |  RIGHT-drag: zoom  |  Shift+Left: orbit"
-        return "Hover-Draw Mode  |  Click to start -> Hover to trace -> Click to finish"
+            return "Drag-Draw Mode (D)  |  Left-Drag: Draw Route (Release to Stop)  |  Right/Shift-drag: Rotate  |  Scroll: Zoom"
+        if m == "hover":
+            return "Hover-Draw Mode (H)  |  1st Click: Start  ->  Move Cursor to Draw  ->  2nd Click: Stop"
+        return "Orbit View Mode (V)  |  Left-Drag: Rotate  |  Ctrl/Middle-Drag: Pan  |  Scroll: Zoom"
 
     def _default_sub() -> str:
         cur_analysis: TerrainAnalysis = state["analysis"]
@@ -1009,6 +1022,10 @@ def launch_interactive_pyvista(
         for act in state[key]:
             try:
                 plotter.remove_actor(act, render=False)
+            except Exception:
+                pass
+            try:
+                plotter.renderer.RemoveViewProp(act)
             except Exception:
                 pass
         state[key] = []
@@ -1086,6 +1103,8 @@ def launch_interactive_pyvista(
     def _handle_pin_click(screen_x: int, screen_y: int) -> None:
         picked = _pick_terrain_xy(screen_x, screen_y)
         if picked is None:
+            _set_status("Click directly on the colored 3D terrain surface to drop a pin.")
+            plotter.render()
             return
         px, py, _ = picked
         cur_analysis: TerrainAnalysis = state["analysis"]
@@ -1094,23 +1113,35 @@ def launch_interactive_pyvista(
         row = int(np.clip(round(py / cs), 0, cur_analysis.dem.ny - 1))
         z_raw = float(cur_analysis.dem.elevation[row, col])
         if not np.isfinite(z_raw):
-            _set_status("Clicked outside valid terrain — click on the colored surface.")
+            _set_status("Clicked a NoData area — click on the colored terrain surface.")
             plotter.render()
             return
 
         if state["pending_start_rc"] is None:
+            # 1st click: clear old route & drop green START pin
+            _remove_actors("path_actors")
             _remove_actors("pin_actors")
+            _clear_preview()
+            state["path_chain"] = None
             state["pending_start_rc"] = (row, col)
             state["pin_actors"].extend(
                 _add_pin_marker(plotter, cur_analysis, col * cs, row * cs, z_raw, z_exaggeration, "START", color="#00e676", scale_mult=1.05)
             )
-            _set_status(f"START pin placed at ({col * cs:.1f}m, {row * cs:.1f}m) — now click GOAL on terrain")
+            _set_status(f"START pin dropped at ({col * cs:.0f}m, {row * cs:.0f}m) — now click 2nd point (GOAL) on terrain!")
             plotter.render()
         else:
+            # 2nd click: drop red GOAL pin and immediately auto-generate A* route!
             start_rc = state["pending_start_rc"]
             goal_rc = (row, col)
+            if abs(goal_rc[0] - start_rc[0]) + abs(goal_rc[1] - start_rc[1]) < 2:
+                _set_status("GOAL is too close to START — click a farther point on the terrain.")
+                plotter.render()
+                return
             state["pending_start_rc"] = None
-            _set_status("Computing autonomous A* route between START and GOAL ...")
+            state["pin_actors"].extend(
+                _add_pin_marker(plotter, cur_analysis, col * cs, row * cs, z_raw, z_exaggeration, "GOAL", color="#ff1744", scale_mult=1.05)
+            )
+            _set_status("Planning smooth A* route from START to GOAL ...")
             plotter.render()
             try:
                 if on_plan_pins is not None:
@@ -1121,24 +1152,30 @@ def launch_interactive_pyvista(
                     gp = astar_plan(cur_analysis, start_rc=start_rc, goal_rc=goal_rc)
                     new_chain = build_path_chain(cur_analysis, gp)
                 _draw_active_route(new_chain)
+                warn = (
+                    f"  [Steep terrain: {new_chain.max_path_slope_deg:.1f} deg]"
+                    if new_chain.max_path_slope_deg > cur_analysis.max_slope_deg
+                    else ""
+                )
                 _set_status(
-                    f"Auto-planned: {new_chain.total_distance_m:.1f} m  |  "
-                    f"Max slope: {new_chain.max_path_slope_deg:.1f} deg  |  Press 'S' to export"
+                    f"Route generated: {new_chain.total_distance_m:.1f} m  |  "
+                    f"Max slope: {new_chain.max_path_slope_deg:.1f} deg{warn}  |  Click again for new START  |  'S' to save"
                 )
                 plotter.render()
             except Exception as exc:
                 _remove_actors("pin_actors")
-                _set_status(f"No traversable path found: {exc}")
+                _set_status(f"Could not generate route: {exc}")
                 plotter.render()
 
     def _finalize_stroke() -> None:
-        pts_xy = state["stroke_xy"]
+        pts_xy = list(state["stroke_xy"])
         state["stroke_xy"] = []
         state["is_dragging"] = False
         state["is_hovering"] = False
         _clear_preview()
         if len(pts_xy) < 2:
-            _set_status("Stroke too short — drag or hover further across the terrain.")
+            _remove_actors("pin_actors")
+            _set_status("Stroke too short — drag/move farther across the terrain.")
             plotter.render()
             return
         cur_analysis: TerrainAnalysis = state["analysis"]
@@ -1162,6 +1199,7 @@ def launch_interactive_pyvista(
             )
             plotter.render()
         except Exception as exc:
+            _remove_actors("pin_actors")
             _set_status(f"Could not build drawn route: {exc}")
             plotter.render()
 
@@ -1171,13 +1209,15 @@ def launch_interactive_pyvista(
             return
         px, py, _ = picked
         cs = state["analysis"].dem.cell_size
-        min_step = max(1.0, cs * 1.1)
+        min_step = max(1.0, cs * 0.9)
         if not state["stroke_xy"]:
             z_raw = float(sample_elevation(state["analysis"].dem, np.array([px]), np.array([py]))[0])
             if not np.isfinite(z_raw):
                 return
-            state["stroke_xy"].append((px, py))
+            _remove_actors("path_actors")
             _remove_actors("pin_actors")
+            state["path_chain"] = None
+            state["stroke_xy"].append((px, py))
             state["pin_actors"].extend(
                 _add_pin_marker(plotter, state["analysis"], px, py, z_raw, z_exaggeration, "START", color="#00e676", scale_mult=0.95)
             )
@@ -1185,8 +1225,10 @@ def launch_interactive_pyvista(
         else:
             lx, ly = state["stroke_xy"][-1]
             if float(np.hypot(px - lx, py - ly)) >= min_step:
-                state["stroke_xy"].append((px, py))
-                _update_preview_stroke()
+                z_raw = float(sample_elevation(state["analysis"].dem, np.array([px]), np.array([py]))[0])
+                if np.isfinite(z_raw):
+                    state["stroke_xy"].append((px, py))
+                    _update_preview_stroke()
 
     def render_scene() -> None:
         plotter.clear_actors()
@@ -1197,6 +1239,8 @@ def launch_interactive_pyvista(
         state["pending_start_rc"] = None
         state["is_dragging"] = False
         state["is_hovering"] = False
+        state["cam_rotating"] = False
+        state["cam_panning"] = False
         state["stroke_xy"] = []
 
         cur_analysis: TerrainAnalysis = state["analysis"]
@@ -1223,8 +1267,7 @@ def launch_interactive_pyvista(
         picker.InitializePickList()
         picker.AddPickList(state["terrain_actor"])
 
-        # Clean top-left 2-line HUD (never collides with bottom-left axes or bottom colorbar!)
-        hud_t = _make_2d_text_actor(_mode_title(), x=0.015, y=0.968, font_size=14, rgb=(0.97, 0.98, 1.0), bold=True)
+        hud_t = _make_2d_text_actor(_mode_title(), x=0.015, y=0.968, font_size=13, rgb=(0.97, 0.98, 1.0), bold=True)
         hud_s = _make_2d_text_actor(_default_sub(), x=0.015, y=0.938, font_size=12, rgb=(0.58, 0.78, 0.99), bold=False)
         plotter.renderer.AddViewProp(hud_t)
         plotter.renderer.AddViewProp(hud_s)
@@ -1269,6 +1312,8 @@ def launch_interactive_pyvista(
         state["pending_start_rc"] = None
         state["is_dragging"] = False
         state["is_hovering"] = False
+        state["cam_rotating"] = False
+        state["cam_panning"] = False
         state["stroke_xy"] = []
         _clear_preview()
         _remove_actors("pin_actors")
@@ -1331,18 +1376,16 @@ def launch_interactive_pyvista(
         nx = screen_x / float(w)
         ny = screen_y / float(h)
 
-        # Toggle 3-dot corner button
         if _hit_box(nx, ny, state["menu_toggle_box"]):
             state["menu_open"] = not state["menu_open"]
             _rebuild_menu()
             plotter.render()
             return True
 
-        # Check expanded menu items
         if state["menu_open"]:
             for action_id, box in state["menu_item_boxes"]:
                 if _hit_box(nx, ny, box):
-                    if action_id in {"pin", "drag", "hover"}:
+                    if action_id in {"pin", "drag", "hover", "orbit"}:
                         set_mode(action_id)
                     elif action_id == "add_dem":
                         handle_add_dem()
@@ -1351,7 +1394,6 @@ def launch_interactive_pyvista(
                     elif action_id == "clear":
                         handle_clear()
                     return True
-            # Click outside dropdown closes menu without dropping a pin
             state["menu_open"] = False
             _rebuild_menu()
             plotter.render()
@@ -1359,98 +1401,158 @@ def launch_interactive_pyvista(
 
         return False
 
+    def _rotate_camera(dx: float, dy: float) -> None:
+        cam = plotter.camera
+        cam.Azimuth(-dx * 0.35)
+        cam.Elevation(dy * 0.35)
+        cam.OrthogonalizeViewUp()
+        plotter.renderer.ResetCameraClippingRange()
+        plotter.render()
+
+    def _pan_camera(dx: float, dy: float) -> None:
+        cam = plotter.camera
+        _, height = plotter.renderer.GetSize()
+        distance = cam.GetDistance()
+        view_h = 2.0 * distance * np.tan(np.radians(cam.GetViewAngle() / 2.0))
+        scale = view_h / max(height, 1)
+        direction = np.asarray(cam.GetDirectionOfProjection(), dtype=np.float64)
+        up = np.asarray(cam.GetViewUp(), dtype=np.float64)
+        right = np.cross(direction, up)
+        right /= max(float(np.linalg.norm(right)), 1e-12)
+        shift = (-dx * right + dy * up) * scale
+        cam.SetPosition(np.asarray(cam.GetPosition()) + shift)
+        cam.SetFocalPoint(np.asarray(cam.GetFocalPoint()) + shift)
+        plotter.renderer.ResetCameraClippingRange()
+        plotter.render()
+
     render_scene()
 
-    # Attach observers directly to VTK interactor (`iren`), NOT `style`!
-    # Priority +10 runs BEFORE TrackballCamera; priority -10 cancels orbit cleanly when consuming Left-drag/menu clicks.
-    style = vtkInteractorStyleTrackballCamera()
+    # Pure user interactor style: zero built-in left-drag conflicts, 100% deterministic press/move/release!
+    style = vtkInteractorStyleUser()
+    style.SetDefaultRenderer(plotter.renderer)
     iren = plotter.iren.interactor
     iren.SetInteractorStyle(style)
 
-    def on_left_press_pre(_caller, _event) -> None:
+    def on_left_down(_caller, _event) -> None:
         x, y = iren.GetEventPosition()
         shift = bool(iren.GetShiftKey())
-        state["suppress_left_orbit"] = False
+        ctrl = bool(iren.GetControlKey())
+        state["last_mouse_xy"] = (x, y)
 
-        # 1. Check 3-dot corner menu first
+        # 1. Top-right 3-dot corner menu always takes priority
         if _handle_menu_click(x, y):
-            state["suppress_left_orbit"] = True
-            state["press_pos"] = None
             return
 
-        mode = state["mode"]
-        # 2. Drag-Draw mode: consume Left-drag for drawing (unless Shift is held to orbit)
-        if mode == "drag" and not shift:
-            picked = _pick_terrain_xy(x, y)
-            if picked is not None:
-                state["suppress_left_orbit"] = True
-                state["is_dragging"] = True
-                state["stroke_xy"] = []
-                _append_stroke_point(x, y)
-                _set_status("Drawing custom route ... release mouse button to finish.")
-                return
-
-        # 3. Hover-Draw mode: second click finishes the hover trace without orbiting
-        if mode == "hover" and not shift and state["is_hovering"]:
-            state["suppress_left_orbit"] = True
-            state["press_pos"] = None
-            _finalize_stroke()
+        # 2. Modifier camera controls (work in every mode on MacBook trackpads)
+        if ctrl:
+            state["cam_panning"] = True
             return
-
-        # Otherwise allow normal orbit on drag, and record press_pos to detect short click (< 6px)
-        state["press_pos"] = (x, y)
-
-    def on_left_press_post(_caller, _event) -> None:
-        if state["suppress_left_orbit"] and style.GetState() != 0:
-            style.EndRotate()
-            style.EndSpin()
-            style.EndPan()
-
-    def on_mouse_move(_caller, _event) -> None:
-        if state["is_dragging"] or state["is_hovering"]:
-            x, y = iren.GetEventPosition()
-            _append_stroke_point(x, y)
-
-    def on_left_release(_caller, _event) -> None:
-        x, y = iren.GetEventPosition()
-        if state["suppress_left_orbit"]:
-            state["suppress_left_orbit"] = False
-            if state["is_dragging"]:
-                _append_stroke_point(x, y)
-                _finalize_stroke()
+        if shift or state["mode"] == "orbit":
+            state["cam_rotating"] = True
             return
-
-        press = state["press_pos"]
-        state["press_pos"] = None
-        if press is None:
-            return
-        click_tol = max(12.0, 0.008 * max(plotter.renderer.GetSize()))
-        if float(np.hypot(x - press[0], y - press[1])) >= click_tol:
-            return  # User orbited camera
 
         mode = state["mode"]
         if mode == "pin":
+            # Immediate 1st-click START, 2nd-click GOAL -> auto-generates path (touchpad friendly!)
             _handle_pin_click(x, y)
-        elif mode == "hover" and not state["is_hovering"]:
+        elif mode == "drag":
+            # If a drag was somehow still open, finalize it cleanly first; otherwise start fresh stroke
+            if state["is_dragging"]:
+                _finalize_stroke()
+                return
             picked = _pick_terrain_xy(x, y)
             if picked is not None:
-                state["is_hovering"] = True
+                state["is_dragging"] = True
                 state["stroke_xy"] = []
                 _append_stroke_point(x, y)
-                _set_status("Hover-drawing active — move mouse over terrain to trace, click again to finish.")
+                _set_status("Drawing route ... drag across terrain and release to stop.")
+            else:
+                _set_status("Press directly on the colored terrain to start drawing.")
                 plotter.render()
+        elif mode == "hover":
+            if state["is_hovering"]:
+                # 2nd click stops hover-drawing and builds final glowing route
+                _finalize_stroke()
+            else:
+                picked = _pick_terrain_xy(x, y)
+                if picked is not None:
+                    state["is_hovering"] = True
+                    state["stroke_xy"] = []
+                    _append_stroke_point(x, y)
+                    _set_status("Hover-drawing active — move cursor over terrain, click again to stop.")
+                    plotter.render()
+                else:
+                    _set_status("Click directly on the colored terrain to start hover-drawing.")
+                    plotter.render()
 
-    iren.AddObserver("LeftButtonPressEvent", on_left_press_pre, 10.0)
-    iren.AddObserver("LeftButtonPressEvent", on_left_press_post, -10.0)
-    iren.AddObserver("MouseMoveEvent", on_mouse_move, 10.0)
-    iren.AddObserver("LeftButtonReleaseEvent", on_left_release, 10.0)
+    def on_mouse_move(_caller, _event) -> None:
+        x, y = iren.GetEventPosition()
+        last = state["last_mouse_xy"]
+
+        if state["is_dragging"] or state["is_hovering"]:
+            _append_stroke_point(x, y)
+        elif state["cam_rotating"] and last is not None:
+            _rotate_camera(x - last[0], y - last[1])
+        elif state["cam_panning"] and last is not None:
+            _pan_camera(x - last[0], y - last[1])
+
+        state["last_mouse_xy"] = (x, y)
+
+    def on_left_up(_caller, _event) -> None:
+        x, y = iren.GetEventPosition()
+        state["cam_rotating"] = False
+        state["cam_panning"] = False
+        state["last_mouse_xy"] = None
+
+        # ALWAYS stop drag-draw on mouse release — even if cursor moved off terrain!
+        if state["is_dragging"]:
+            _append_stroke_point(x, y)
+            _finalize_stroke()
+
+    def on_right_down(_caller, _event) -> None:
+        state["cam_rotating"] = True
+        state["last_mouse_xy"] = iren.GetEventPosition()
+
+    def on_right_up(_caller, _event) -> None:
+        state["cam_rotating"] = False
+        state["last_mouse_xy"] = None
+
+    def on_middle_down(_caller, _event) -> None:
+        state["cam_panning"] = True
+        state["last_mouse_xy"] = iren.GetEventPosition()
+
+    def on_middle_up(_caller, _event) -> None:
+        state["cam_panning"] = False
+        state["last_mouse_xy"] = None
+
+    def on_wheel_forward(_caller, _event) -> None:
+        plotter.camera.Zoom(1.15)
+        plotter.renderer.ResetCameraClippingRange()
+        plotter.render()
+
+    def on_wheel_backward(_caller, _event) -> None:
+        plotter.camera.Zoom(1.0 / 1.15)
+        plotter.renderer.ResetCameraClippingRange()
+        plotter.render()
+
+    iren.AddObserver("LeftButtonPressEvent", on_left_down, 1.0)
+    iren.AddObserver("LeftButtonReleaseEvent", on_left_up, 1.0)
+    iren.AddObserver("MouseMoveEvent", on_mouse_move, 1.0)
+    iren.AddObserver("RightButtonPressEvent", on_right_down, 1.0)
+    iren.AddObserver("RightButtonReleaseEvent", on_right_up, 1.0)
+    iren.AddObserver("MiddleButtonPressEvent", on_middle_down, 1.0)
+    iren.AddObserver("MiddleButtonReleaseEvent", on_middle_up, 1.0)
+    iren.AddObserver("MouseWheelForwardEvent", on_wheel_forward, 1.0)
+    iren.AddObserver("MouseWheelBackwardEvent", on_wheel_backward, 1.0)
 
     # Keyboard shortcuts
     plotter.add_key_event("p", lambda: set_mode("pin"))
     plotter.add_key_event("d", lambda: set_mode("drag"))
     plotter.add_key_event("h", lambda: set_mode("hover"))
+    plotter.add_key_event("v", lambda: set_mode("orbit"))
     plotter.add_key_event("c", handle_clear)
     plotter.add_key_event("s", handle_save)
+    plotter.add_key_event("Escape", lambda: _finalize_stroke() if (state["is_dragging"] or state["is_hovering"]) else set_mode(state["mode"]))
     if on_add_dem is not None:
         plotter.add_key_event("o", handle_add_dem)
 
@@ -1467,4 +1569,16 @@ def launch_interactive_pyvista(
         )
         update_rover(0.0)
 
+    if not _show:
+        return {
+            "plotter": plotter,
+            "iren": iren,
+            "state": state,
+            "set_mode": set_mode,
+            "on_left_down": on_left_down,
+            "on_mouse_move": on_mouse_move,
+            "on_left_up": on_left_up,
+        }
+
     plotter.show()
+    return None
