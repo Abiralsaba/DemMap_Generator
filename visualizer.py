@@ -164,35 +164,64 @@ def _add_glowing_path(
     path_chain: PathChain,
     z_exaggeration: float = 1.4,
 ) -> list[pv.Actor]:
-    """Render a smooth fiery red-orange bordered + bright yellow core terrain-hugging path."""
+    """Render a sleek zoom-invariant fiery red-orange + bright yellow core terrain-hugging path.
+
+    Uses screen-space rounded tubes (`render_lines_as_tubes=True`) so the route stays thin,
+    sharp, and proportional whether zoomed out to 10 km or zoomed closely into a valley.
+    """
     z_ref = _z_ref_of(analysis)
     span = _dem_span(analysis)
-    lift = max(0.55, span * 0.0038)
+    lift = max(0.35, span * 0.0014)
 
     base_pts = path_chain.dense_xyz.copy()
     base_pts[:, 2] = _display_z(base_pts[:, 2], z_ref, z_exaggeration) + lift
 
-    n_spline = max(380, len(base_pts))
-    r_outer = max(0.88, span * 0.0046)
-    r_core = r_outer * 0.50
-
-    actors: list[pv.Actor] = []
+    n_spline = max(420, len(base_pts))
     outer_spline = pv.Spline(base_pts, n_points=n_spline)
 
-    # 1. Soft red outer glow halo
-    halo = outer_spline.tube(radius=r_outer * 1.32, n_sides=18)
-    actors.append(plotter.add_mesh(halo, color="#d91600", lighting=False, opacity=0.32, pickable=False, reset_camera=False))
+    actors: list[pv.Actor] = []
+    # 1. Soft red outer glow halo (screen-space pixels -> never bloats on zoom)
+    a_halo = plotter.add_mesh(
+        outer_spline,
+        color="#d91600",
+        line_width=9.5,
+        render_lines_as_tubes=True,
+        lighting=False,
+        opacity=0.34,
+        pickable=False,
+        reset_camera=False,
+    )
+    actors.append(a_halo)
 
-    # 2. Vivid opaque red-orange body ribbon
-    body = outer_spline.tube(radius=r_outer, n_sides=20)
-    actors.append(plotter.add_mesh(body, color="#ff2a00", lighting=False, opacity=1.0, pickable=False, reset_camera=False))
+    # 2. Vivid sleek red-orange border
+    a_body = plotter.add_mesh(
+        outer_spline,
+        color="#ff2e00",
+        line_width=5.8,
+        render_lines_as_tubes=True,
+        lighting=False,
+        opacity=1.0,
+        pickable=False,
+        reset_camera=False,
+    )
+    a_body.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    a_body.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-1.0, -4.0)
+    actors.append(a_body)
 
-    # 3. Bright glowing yellow core riding cleanly along the top crest of the red-orange tube
-    core_pts = base_pts.copy()
-    core_pts[:, 2] += r_outer * 0.58
-    core_spline = pv.Spline(core_pts, n_points=n_spline)
-    core = core_spline.tube(radius=r_core, n_sides=20)
-    actors.append(plotter.add_mesh(core, color="#fff23b", lighting=False, opacity=1.0, pickable=False, reset_camera=False))
+    # 3. Thin bright glowing yellow center core on the exact same centerline (zero parallax gap at any zoom!)
+    a_core = plotter.add_mesh(
+        outer_spline,
+        color="#fff23b",
+        line_width=2.4,
+        render_lines_as_tubes=False,
+        lighting=False,
+        opacity=1.0,
+        pickable=False,
+        reset_camera=False,
+    )
+    a_core.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    a_core.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-8.0, -80.0)
+    actors.append(a_core)
     return actors
 
 
@@ -208,25 +237,35 @@ def _add_pin_marker(
     scale_mult: float = 1.0,
     top_down_2d: bool = False,
 ) -> list[pv.Actor]:
-    """Place a single span-scaled 3D pin + sphere + label on the terrain surface."""
+    """Place a small zoom-invariant 3D glossy marker sphere + label right on the route endpoint."""
     z_ref = _z_ref_of(analysis)
     span = _dem_span(analysis)
     z_ground = float(_display_z(z_raw, z_ref, z_exaggeration))
-    radius = max(1.65, span * 0.0105) * scale_mult
-    pin_h = max(2.4, span * 0.018) if not top_down_2d else max(1.4, span * 0.009)
-    lbl_lift = max(1.8, span * 0.013)
+    z_pos = z_ground + max(0.55, span * 0.0022)
+    lbl_lift = max(0.75, span * 0.0045)
+
+    pt_cloud = pv.PolyData(np.asarray([[x, y, z_pos]], dtype=np.float64))
+    pt_size = float(np.clip(round(14.0 * scale_mult), 10, 18))
 
     actors: list[pv.Actor] = []
-    z_pin_top = z_ground + pin_h
-    if not top_down_2d:
-        pin = pv.Line((x, y, z_ground), (x, y, z_pin_top))
-        actors.append(plotter.add_mesh(pin, color=color, line_width=2.5, pickable=False, reset_camera=False))
-    sphere = pv.Sphere(radius=radius, center=(x, y, z_pin_top))
-    actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5, pickable=False, reset_camera=False))
+    # Single sleek glossy colored sphere (screen-space size -> stays small and crisp at every zoom!)
+    a_dot = plotter.add_mesh(
+        pt_cloud,
+        color=color,
+        render_points_as_spheres=True,
+        point_size=pt_size,
+        specular=0.45,
+        pickable=False,
+        reset_camera=False,
+    )
+    a_dot.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+    a_dot.mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-20.0)
+    actors.append(a_dot)
+
     lbl_actor = plotter.add_point_labels(
-        np.asarray([[x, y, z_pin_top + lbl_lift]]),
+        np.asarray([[x, y, z_pos + lbl_lift]]),
         [label],
-        font_size=12 if not top_down_2d else 11,
+        font_size=11 if not top_down_2d else 10,
         text_color="#ffffff",
         fill_shape=True,
         shape_color="#111827",
@@ -1076,7 +1115,7 @@ def launch_interactive_pyvista(
             state["preview_actor"] = plotter.add_mesh(
                 poly,
                 color="#ffef3b",
-                line_width=6.0,
+                line_width=4.0,
                 render_lines_as_tubes=True,
                 lighting=False,
                 pickable=False,
@@ -1267,8 +1306,8 @@ def launch_interactive_pyvista(
         picker.InitializePickList()
         picker.AddPickList(state["terrain_actor"])
 
-        hud_t = _make_2d_text_actor(_mode_title(), x=0.015, y=0.968, font_size=13, rgb=(0.97, 0.98, 1.0), bold=True)
-        hud_s = _make_2d_text_actor(_default_sub(), x=0.015, y=0.938, font_size=12, rgb=(0.58, 0.78, 0.99), bold=False)
+        hud_t = _make_2d_text_actor(_mode_title(), x=0.015, y=0.968, font_size=15, rgb=(0.97, 0.98, 1.0), bold=True)
+        hud_s = _make_2d_text_actor(_default_sub(), x=0.015, y=0.936, font_size=13, rgb=(0.58, 0.78, 0.99), bold=False)
         plotter.renderer.AddViewProp(hud_t)
         plotter.renderer.AddViewProp(hud_s)
         state["hud_title"] = hud_t
