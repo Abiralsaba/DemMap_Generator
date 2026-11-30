@@ -12,14 +12,16 @@ End-to-end 5-stage autonomous rover navigation & interactive route studio built 
 
 ## Interactive 3D Controls (`python3 main.py`)
 
-| Shortcut / Button | Mode / Action | How to Use |
+Click the **`•••` (3-dot) menu** in the **top-right corner** to expand all tools (or use keyboard shortcuts directly):
+
+| Shortcut | Menu Item | How to Use |
 |---|---|---|
-| **`P`** / **Pin (P)** | **Drop Pins → Auto Path** *(default)* | Left-click **START**, then left-click **GOAL** on the 3D terrain → automatically generates the smooth glowing A\* route. Left-drag still orbits. |
-| **`D`** / **Drag (D)** | **Freehand Drag-Draw** | **LEFT-drag** across the 3D terrain to draw your own path live. **MIDDLE-drag**: pan, **RIGHT-drag**: zoom, **Shift+Left-drag**: orbit. |
-| **`H`** / **Hover (H)** | **Hover-Draw** | Click once on the terrain, **move/hover** your cursor across the terrain to trace a route without holding the mouse button, click again to finish. |
-| **`O`** / **Add DEM (O)** | **Add Your Own DEM** | Opens a native file picker, saves your DEM into `dems/`, and reloads the 3D terrain & route live. |
-| **`S`** | **Save / Export Route** | Exports the current route (auto-planned or hand-drawn) to `outputs/` (2D PNG, 3D PNG, Dashboard PNG, `path_chain.json`, `path_chain.csv`). |
-| **`C`** | **Clear** | Clears current pins and route. |
+| **`P`** | **Drop Pins: START -> GOAL** *(default)* | Left-click **START**, then left-click **GOAL** on the 3D terrain → automatically generates the smooth glowing A\* route. Left-drag still orbits. |
+| **`D`** | **Freehand Drag-Draw** | **LEFT-drag** across the 3D terrain to draw your own path live. **MIDDLE-drag**: pan, **RIGHT-drag**: zoom, **Shift+Left-drag**: orbit. |
+| **`H`** | **Hover-Draw Route** | Click once on the terrain, **move/hover** your cursor across the terrain to trace a route without holding the mouse button, click again to finish. |
+| **`O`** | **+ Add Your Own DEM** | Opens a native file picker, saves your DEM into `dems/`, and reloads the 3D terrain & route live. |
+| **`S`** | **Save Route Outputs** | Exports the current route (auto-planned or hand-drawn) to `outputs/` (2D PNG, 3D PNG, Dashboard PNG, `path_chain.json`, `path_chain.csv`). |
+| **`C`** | **Clear Route & Pins** | Clears current pins and route. |
 
 You can also launch directly into any mode:
 ```bash
