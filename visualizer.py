@@ -43,23 +43,51 @@ def _get_colormap(name: str = "terrain") -> mcolors.Colormap:
     return mcolors.LinearSegmentedColormap.from_list("vivid_terrain", colors)
 
 
+def _z_ref_of(analysis: TerrainAnalysis) -> float:
+    """Reference median elevation for centered vertical exaggeration."""
+    return float(np.nanmedian(analysis.dem.elevation))
+
+
+def _display_z(z: np.ndarray | float, z_ref: float, z_exaggeration: float) -> np.ndarray | float:
+    """Apply visual vertical exaggeration centered around z_ref."""
+    return z_ref + (z - z_ref) * z_exaggeration
+
+
+def _dem_span(analysis: TerrainAnalysis) -> float:
+    """Horizontal extent (meters) of the DEM."""
+    return float(max(analysis.dem.nx - 1, analysis.dem.ny - 1) * analysis.dem.cell_size)
+
+
+def compute_auto_z_exag(analysis: TerrainAnalysis) -> float:
+    """Choose a visually clear vertical exaggeration proportional to horizontal span vs relief."""
+    span = _dem_span(analysis)
+    valid = analysis.dem.elevation[np.isfinite(analysis.dem.elevation)]
+    if len(valid) < 2:
+        return 1.4
+    p2, p98 = np.percentile(valid, [2, 98])
+    relief = max(float(p98 - p2), 1.0)
+    return float(np.clip(0.115 * span / relief, 1.3, 6.0))
+
+
 def build_terrain_mesh(analysis: TerrainAnalysis, z_exaggeration: float = 1.0) -> pv.StructuredGrid:
-    """Build a PyVista StructuredGrid with guaranteed coordinate & scalar alignment."""
+    """Build a PyVista StructuredGrid with centered Z exaggeration and NoData cell masking."""
     dem = analysis.dem
     X, Y = dem.meshgrid_xy()
     Z_raw = dem.elevation
-    Z_plot = Z_raw * z_exaggeration
+    valid = np.isfinite(Z_raw)
+    z_ref = float(np.nanmedian(Z_raw)) if np.any(valid) else 0.0
+    safe_Z = np.where(valid, Z_raw, z_ref)
+    Z_plot = _display_z(safe_Z, z_ref, z_exaggeration)
 
     grid = pv.StructuredGrid(X, Y, Z_plot)
 
     # PyVista StructuredGrid flattens 2D arrays in Fortran order ('F').
-    elev_f = Z_raw.ravel(order="F")
-    if z_exaggeration == 1.0:
-        assert np.allclose(grid.points[:, 2], elev_f, equal_nan=True), "StructuredGrid ordering mismatch!"
-
-    grid["Elevation (m)"] = elev_f
-    grid["Slope (deg)"] = analysis.slope_deg.ravel(order="F")
+    grid["Elevation (m)"] = safe_Z.ravel(order="F")
+    grid["Slope (deg)"] = np.where(np.isfinite(analysis.slope_deg), analysis.slope_deg, 0.0).ravel(order="F")
     grid["Obstacle"] = analysis.obstacle_mask.astype(np.float32).ravel(order="F")
+
+    cell_valid = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+    grid.cell_data["valid_cell"] = cell_valid.ravel(order="F").astype(np.uint8)
     return grid
 
 
@@ -103,7 +131,9 @@ def rover_transform_matrix(
 ) -> np.ndarray:
     """Compute a 4x4 pose matrix aligning the rover (+X forward, +Z terrain normal)."""
     x, y = float(pos_xy[0]), float(pos_xy[1])
-    z = float(sample_elevation(analysis.dem, np.array([x]), np.array([y]))[0]) * z_exaggeration
+    z_ref = _z_ref_of(analysis)
+    z_raw = float(sample_elevation(analysis.dem, np.array([x]), np.array([y]))[0])
+    z = float(_display_z(z_raw, z_ref, z_exaggeration))
 
     up = sample_normal(analysis, x, y)
     up = np.array([up[0] * z_exaggeration, up[1] * z_exaggeration, up[2]], dtype=np.float64)
@@ -124,22 +154,26 @@ def rover_transform_matrix(
     T[:3, 0] = fwd
     T[:3, 1] = left
     T[:3, 2] = up
-    T[:3, 3] = [x, y, z + 0.12]
+    T[:3, 3] = [x, y, z + max(0.12, _dem_span(analysis) * 0.001)]
     return T
 
 
 def _add_glowing_path(
     plotter: pv.Plotter,
+    analysis: TerrainAnalysis,
     path_chain: PathChain,
-    cell_size: float,
     z_exaggeration: float = 1.4,
 ) -> list[pv.Actor]:
     """Render a smooth fiery red-orange bordered + bright yellow core terrain-hugging path."""
-    base_pts = path_chain.dense_xyz.copy()
-    base_pts[:, 2] = base_pts[:, 2] * z_exaggeration + max(0.55, cell_size * 0.55)
+    z_ref = _z_ref_of(analysis)
+    span = _dem_span(analysis)
+    lift = max(0.55, span * 0.0038)
 
-    n_spline = max(360, len(base_pts))
-    r_outer = max(0.88, cell_size * 0.90)
+    base_pts = path_chain.dense_xyz.copy()
+    base_pts[:, 2] = _display_z(base_pts[:, 2], z_ref, z_exaggeration) + lift
+
+    n_spline = max(380, len(base_pts))
+    r_outer = max(0.88, span * 0.0046)
     r_core = r_outer * 0.50
 
     actors: list[pv.Actor] = []
@@ -147,41 +181,50 @@ def _add_glowing_path(
 
     # 1. Soft red outer glow halo
     halo = outer_spline.tube(radius=r_outer * 1.32, n_sides=18)
-    actors.append(plotter.add_mesh(halo, color="#d91600", lighting=False, opacity=0.32))
+    actors.append(plotter.add_mesh(halo, color="#d91600", lighting=False, opacity=0.32, pickable=False))
 
     # 2. Vivid opaque red-orange body ribbon
     body = outer_spline.tube(radius=r_outer, n_sides=20)
-    actors.append(plotter.add_mesh(body, color="#ff2a00", lighting=False, opacity=1.0))
+    actors.append(plotter.add_mesh(body, color="#ff2a00", lighting=False, opacity=1.0, pickable=False))
 
     # 3. Bright glowing yellow core riding cleanly along the top crest of the red-orange tube
     core_pts = base_pts.copy()
     core_pts[:, 2] += r_outer * 0.58
     core_spline = pv.Spline(core_pts, n_points=n_spline)
     core = core_spline.tube(radius=r_core, n_sides=20)
-    actors.append(plotter.add_mesh(core, color="#fff23b", lighting=False, opacity=1.0))
+    actors.append(plotter.add_mesh(core, color="#fff23b", lighting=False, opacity=1.0, pickable=False))
     return actors
 
 
 def _add_pin_marker(
     plotter: pv.Plotter,
+    analysis: TerrainAnalysis,
     x: float,
     y: float,
-    z_ground: float,
+    z_raw: float,
+    z_exaggeration: float,
     label: str,
     color: str,
-    radius: float = 1.65,
+    scale_mult: float = 1.0,
     top_down_2d: bool = False,
 ) -> list[pv.Actor]:
-    """Place a single 3D pin + sphere + label on the terrain surface."""
+    """Place a single span-scaled 3D pin + sphere + label on the terrain surface."""
+    z_ref = _z_ref_of(analysis)
+    span = _dem_span(analysis)
+    z_ground = float(_display_z(z_raw, z_ref, z_exaggeration))
+    radius = max(1.65, span * 0.0105) * scale_mult
+    pin_h = max(2.4, span * 0.018) if not top_down_2d else max(1.4, span * 0.009)
+    lbl_lift = max(1.8, span * 0.013)
+
     actors: list[pv.Actor] = []
-    z_pin_top = z_ground + (2.4 if not top_down_2d else 1.4)
+    z_pin_top = z_ground + pin_h
     if not top_down_2d:
         pin = pv.Line((x, y, z_ground), (x, y, z_pin_top))
-        actors.append(plotter.add_mesh(pin, color=color, line_width=2.5))
+        actors.append(plotter.add_mesh(pin, color=color, line_width=2.5, pickable=False))
     sphere = pv.Sphere(radius=radius, center=(x, y, z_pin_top))
-    actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5))
+    actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5, pickable=False))
     lbl_actor = plotter.add_point_labels(
-        np.asarray([[x, y, z_pin_top + 1.8]]),
+        np.asarray([[x, y, z_pin_top + lbl_lift]]),
         [label],
         font_size=12 if not top_down_2d else 11,
         text_color="#ffffff",
@@ -214,13 +257,22 @@ def _populate_3d_scene(
     so interactive modes can pick directly on `terrain_actor` and update routes without rebuilding the mesh.
     """
     grid = build_terrain_mesh(analysis, z_exaggeration=z_exaggeration)
-    surf = grid.extract_surface().compute_normals(cell_normals=False, point_normals=True)
+    if np.any(grid.cell_data["valid_cell"] == 0):
+        surf = grid.threshold(value=(1, 1), scalars="valid_cell", preference="cell").extract_surface()
+    else:
+        surf = grid.extract_surface()
+    surf = surf.compute_normals(cell_normals=False, point_normals=True)
     cmap = _get_colormap(cmap_name)
+
+    valid_vals = analysis.dem.elevation[np.isfinite(analysis.dem.elevation)]
+    vmin = float(np.percentile(valid_vals, 2))
+    vmax = float(np.percentile(valid_vals, 98))
 
     terrain_actor = plotter.add_mesh(
         surf,
         scalars="Elevation (m)",
         cmap=cmap,
+        clim=(vmin, vmax),
         smooth_shading=True,
         specular=0.14,
         specular_power=18,
@@ -250,36 +302,35 @@ def _populate_3d_scene(
 
     path_actors: list[pv.Actor] = []
     if path_chain is not None:
-        path_actors.extend(
-            _add_glowing_path(plotter, path_chain, analysis.dem.cell_size, z_exaggeration=z_exaggeration)
-        )
+        path_actors.extend(_add_glowing_path(plotter, analysis, path_chain, z_exaggeration=z_exaggeration))
         markers = path_chain.waypoints if show_waypoints else [path_chain.waypoints[0], path_chain.waypoints[-1]]
         for wp in markers:
-            z_ground = wp.z * z_exaggeration
             if wp.index == 0:
-                color, radius = "#00e676", 1.65
+                color, scale_mult = "#00e676", 1.0
             elif wp.index == len(path_chain.waypoints) - 1:
-                color, radius = "#ff1744", 1.65
+                color, scale_mult = "#ff1744", 1.0
             else:
-                color, radius = "#ffd54f", 1.05
+                color, scale_mult = "#ffd54f", 0.65
 
             if show_labels:
                 path_actors.extend(
                     _add_pin_marker(
-                        plotter, wp.x, wp.y, z_ground, wp.label, color=color, radius=radius, top_down_2d=top_down_2d
+                        plotter, analysis, wp.x, wp.y, wp.z, z_exaggeration, wp.label, color=color, scale_mult=scale_mult, top_down_2d=top_down_2d
                     )
                 )
             else:
-                z_pin_top = z_ground + (2.4 if not top_down_2d else 1.4)
-                sphere = pv.Sphere(radius=radius, center=(wp.x, wp.y, z_pin_top))
-                path_actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5))
+                z_ref = _z_ref_of(analysis)
+                span = _dem_span(analysis)
+                z_pin_top = float(_display_z(wp.z, z_ref, z_exaggeration)) + max(2.4, span * 0.018)
+                sphere = pv.Sphere(radius=max(1.65, span * 0.0105) * scale_mult, center=(wp.x, wp.y, z_pin_top))
+                path_actors.append(plotter.add_mesh(sphere, color=color, smooth_shading=True, specular=0.5, pickable=False))
 
     rover_actor: Optional[pv.Actor] = None
     rover_base: Optional[pv.PolyData] = None
     if show_rover and path_chain is not None:
         idx = int(len(path_chain.dense_xyz) * 0.30) if rover_progress_idx is None else rover_progress_idx
         idx = int(np.clip(idx, 0, len(path_chain.dense_xyz) - 2))
-        rover_base = build_rover_mesh(scale=max(1.0, analysis.dem.cell_size * 1.1))
+        rover_base = build_rover_mesh(scale=max(1.0, _dem_span(analysis) * 0.007))
         T = rover_transform_matrix(
             analysis,
             path_chain.dense_xyz[idx, :2],
@@ -290,11 +341,12 @@ def _populate_3d_scene(
         rover_posed.transform(T, inplace=True)
         rover_actor = plotter.add_mesh(rover_posed, color="#e8eef5", metallic=0.35, roughness=0.35, pickable=False)
 
-    # Camera framing
-    cx = float(0.5 * (analysis.dem.nx - 1) * analysis.dem.cell_size)
-    cy = float(0.5 * (analysis.dem.ny - 1) * analysis.dem.cell_size)
-    cz = float(np.nanmean(analysis.dem.elevation) * z_exaggeration)
-    span = float(max(analysis.dem.nx, analysis.dem.ny) * analysis.dem.cell_size)
+    # Camera framing centered on the actual valid terrain bounds
+    b = surf.bounds
+    cx = 0.5 * (b[0] + b[1])
+    cy = 0.5 * (b[2] + b[3])
+    cz = 0.5 * (b[4] + b[5])
+    span = float(max(b[1] - b[0], b[3] - b[2]))
 
     if top_down_2d:
         plotter.camera_position = [
@@ -305,8 +357,8 @@ def _populate_3d_scene(
         plotter.enable_parallel_projection()
     else:
         plotter.camera_position = [
-            (cx - span * 0.88, cy - span * 1.06, cz + span * 0.72),
-            (cx, cy - span * 0.03, cz),
+            (cx - span * 0.96, cy - span * 1.18, cz + span * 0.78),
+            (cx, cy - span * 0.07, cz),
             (0.0, 0.0, 1.0),
         ]
 
@@ -382,15 +434,15 @@ def render_2d_dem_path_chain(
     ax.set_facecolor("#0d1117")
 
     ls = mcolors.LightSource(azdeg=315, altdeg=42)
-    rgb = ls.shade(
-        np.nan_to_num(dem.elevation, nan=float(np.nanmin(dem.elevation))),
-        cmap=cmap,
-        vert_exag=1.8,
-        blend_mode="soft",
-    )
+    valid = np.isfinite(dem.elevation)
+    valid_vals = dem.elevation[valid]
+    vmin, vmax = float(np.percentile(valid_vals, 2)), float(np.percentile(valid_vals, 98))
+    filled = np.where(valid, dem.elevation, vmin)
+    rgb = ls.shade(filled, cmap=cmap, vmin=vmin, vmax=vmax, vert_exag=2.0, blend_mode="soft")
+    rgb[~valid, :3] = [0.05, 0.07, 0.11]
     ax.imshow(rgb, origin="lower", extent=extent, aspect="equal")
 
-    norm = mcolors.Normalize(vmin=float(np.nanmin(dem.elevation)), vmax=float(np.nanmax(dem.elevation)))
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
     cbar = fig.colorbar(sm, ax=ax, fraction=0.042, pad=0.02)
     cbar.set_label("Elevation (m)", color="#e6edf3", fontsize=10)
@@ -517,12 +569,12 @@ def render_combined_dashboard(
     ax_2d = fig.add_subplot(gs[0, 1])
     ax_2d.set_facecolor("#0d1117")
     ls = mcolors.LightSource(azdeg=315, altdeg=42)
-    rgb = ls.shade(
-        np.nan_to_num(dem.elevation, nan=float(np.nanmin(dem.elevation))),
-        cmap=cmap,
-        vert_exag=1.8,
-        blend_mode="soft",
-    )
+    valid = np.isfinite(dem.elevation)
+    valid_vals = dem.elevation[valid]
+    vmin, vmax = float(np.percentile(valid_vals, 2)), float(np.percentile(valid_vals, 98))
+    filled = np.where(valid, dem.elevation, vmin)
+    rgb = ls.shade(filled, cmap=cmap, vmin=vmin, vmax=vmax, vert_exag=2.0, blend_mode="soft")
+    rgb[~valid, :3] = [0.05, 0.07, 0.11]
     ax_2d.imshow(rgb, origin="lower", extent=extent, aspect="equal")
 
     px, py = path_chain.dense_xyz[:, 0], path_chain.dense_xyz[:, 1]
@@ -977,16 +1029,15 @@ def launch_interactive_pyvista(
         cur_analysis: TerrainAnalysis = state["analysis"]
 
         if new_chain is not None:
-            cs = cur_analysis.dem.cell_size
             state["path_actors"].extend(
-                _add_glowing_path(plotter, new_chain, cs, z_exaggeration=z_exaggeration)
+                _add_glowing_path(plotter, cur_analysis, new_chain, z_exaggeration=z_exaggeration)
             )
             markers = new_chain.waypoints if show_waypoints else [new_chain.waypoints[0], new_chain.waypoints[-1]]
             for wp in markers:
                 color = "#00e676" if wp.index == 0 else ("#ff1744" if wp.index == len(new_chain.waypoints) - 1 else "#ffd54f")
-                radius = 1.65 if wp.index in (0, len(new_chain.waypoints) - 1) else 1.05
+                scale_mult = 1.0 if wp.index in (0, len(new_chain.waypoints) - 1) else 0.65
                 state["path_actors"].extend(
-                    _add_pin_marker(plotter, wp.x, wp.y, wp.z * z_exaggeration, wp.label, color=color, radius=radius)
+                    _add_pin_marker(plotter, cur_analysis, wp.x, wp.y, wp.z, z_exaggeration, wp.label, color=color, scale_mult=scale_mult)
                 )
 
         _refresh_hud()
@@ -999,7 +1050,9 @@ def launch_interactive_pyvista(
             return
         cur_analysis: TerrainAnalysis = state["analysis"]
         arr = np.asarray(pts_xy, dtype=np.float64)
-        zs = sample_elevation(cur_analysis.dem, arr[:, 0], arr[:, 1]) * z_exaggeration + max(0.75, cur_analysis.dem.cell_size * 0.75)
+        z_ref = _z_ref_of(cur_analysis)
+        lift = max(0.75, _dem_span(cur_analysis) * 0.005)
+        zs = _display_z(sample_elevation(cur_analysis.dem, arr[:, 0], arr[:, 1]), z_ref, z_exaggeration) + lift
         pts3d = np.column_stack([arr[:, 0], arr[:, 1], zs])
         poly = pv.lines_from_points(pts3d)
         if state["preview_actor"] is None:
@@ -1039,13 +1092,17 @@ def launch_interactive_pyvista(
         cs = cur_analysis.dem.cell_size
         col = int(np.clip(round(px / cs), 0, cur_analysis.dem.nx - 1))
         row = int(np.clip(round(py / cs), 0, cur_analysis.dem.ny - 1))
-        z_ground = float(cur_analysis.dem.elevation[row, col]) * z_exaggeration
+        z_raw = float(cur_analysis.dem.elevation[row, col])
+        if not np.isfinite(z_raw):
+            _set_status("Clicked outside valid terrain — click on the colored surface.")
+            plotter.render()
+            return
 
         if state["pending_start_rc"] is None:
             _remove_actors("pin_actors")
             state["pending_start_rc"] = (row, col)
             state["pin_actors"].extend(
-                _add_pin_marker(plotter, col * cs, row * cs, z_ground, "START", color="#00e676", radius=1.75)
+                _add_pin_marker(plotter, cur_analysis, col * cs, row * cs, z_raw, z_exaggeration, "START", color="#00e676", scale_mult=1.05)
             )
             _set_status(f"START pin placed at ({col * cs:.1f}m, {row * cs:.1f}m) — now click GOAL on terrain")
             plotter.render()
@@ -1116,10 +1173,14 @@ def launch_interactive_pyvista(
         cs = state["analysis"].dem.cell_size
         min_step = max(1.0, cs * 1.1)
         if not state["stroke_xy"]:
+            z_raw = float(sample_elevation(state["analysis"].dem, np.array([px]), np.array([py]))[0])
+            if not np.isfinite(z_raw):
+                return
             state["stroke_xy"].append((px, py))
-            z_g = float(sample_elevation(state["analysis"].dem, np.array([px]), np.array([py]))[0]) * z_exaggeration
             _remove_actors("pin_actors")
-            state["pin_actors"].extend(_add_pin_marker(plotter, px, py, z_g, "START", color="#00e676", radius=1.55))
+            state["pin_actors"].extend(
+                _add_pin_marker(plotter, state["analysis"], px, py, z_raw, z_exaggeration, "START", color="#00e676", scale_mult=0.95)
+            )
             plotter.render()
         else:
             lx, ly = state["stroke_xy"][-1]
