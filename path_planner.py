@@ -399,6 +399,113 @@ def build_path_chain(
     )
 
 
+def build_custom_drawn_path(
+    analysis: TerrainAnalysis,
+    drawn_xy: np.ndarray,
+    resample_spacing_m: float = 0.35,
+) -> PathChain:
+    """Build a smooth terrain-draped PathChain from a user's hand-drawn (drag/hover) 2D stroke."""
+    dem = analysis.dem
+    cs = dem.cell_size
+    pts = np.asarray(drawn_xy, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 2:
+        raise ValueError("Need at least 2 points to build a drawn path.")
+
+    # Clamp to DEM bounds and remove near-duplicate points
+    pts[:, 0] = np.clip(pts[:, 0], 0.0, (dem.nx - 1) * cs)
+    pts[:, 1] = np.clip(pts[:, 1], 0.0, (dem.ny - 1) * cs)
+
+    filtered = [pts[0]]
+    min_step = max(0.4, cs * 0.5)
+    for p in pts[1:]:
+        if float(np.hypot(p[0] - filtered[-1][0], p[1] - filtered[-1][1])) >= min_step:
+            filtered.append(p)
+    if float(np.hypot(pts[-1][0] - filtered[-1][0], pts[-1][1] - filtered[-1][1])) > 1e-4:
+        filtered.append(pts[-1])
+    clean_xy = np.asarray(filtered, dtype=np.float64)
+    if len(clean_xy) < 2:
+        raise ValueError("Drawn path is too short.")
+
+    # Gentle moving-average smoothing while pinning exact start & goal
+    smoothed = clean_xy.copy()
+    for _ in range(4):
+        if len(smoothed) < 3:
+            break
+        nxt = smoothed.copy()
+        nxt[1:-1] = 0.25 * smoothed[:-2] + 0.50 * smoothed[1:-1] + 0.25 * smoothed[2:]
+        smoothed = nxt
+
+    dense_xy = _resample_catmull_rom(smoothed, spacing_m=resample_spacing_m)
+    dense_xy[:, 0] = np.clip(dense_xy[:, 0], 0.0, (dem.nx - 1) * cs)
+    dense_xy[:, 1] = np.clip(dense_xy[:, 1], 0.0, (dem.ny - 1) * cs)
+    dense_z = sample_elevation(dem, dense_xy[:, 0], dense_xy[:, 1])
+    dense_xyz = np.column_stack([dense_xy[:, 0], dense_xy[:, 1], dense_z])
+
+    diffs = np.diff(dense_xyz, axis=0)
+    step_3d = np.linalg.norm(diffs, axis=1)
+    dense_dist = np.concatenate([[0.0], np.cumsum(step_3d)])
+
+    cols = np.clip(np.round(dense_xy[:, 0] / cs).astype(int), 0, dem.nx - 1)
+    rows = np.clip(np.round(dense_xy[:, 1] / cs).astype(int), 0, dem.ny - 1)
+    dense_slope_deg = analysis.slope_deg[rows, cols]
+    grid_cells = np.column_stack([rows, cols]).astype(np.int32)
+
+    # Extract evenly-spaced ordered waypoints along the drawn curve (START, WP 1..N, GOAL)
+    total_len = float(dense_dist[-1])
+    n_wps = max(2, min(14, int(round(total_len / max(15.0, cs * 15.0))) + 1))
+    wp_sample_idxs = np.unique(np.round(np.linspace(0, len(dense_xyz) - 1, n_wps)).astype(int))
+
+    waypoints: list[Waypoint] = []
+    for idx, si in enumerate(wp_sample_idxs):
+        x, y, z_val = float(dense_xyz[si, 0]), float(dense_xyz[si, 1]), float(dense_xyz[si, 2])
+        r, c = int(rows[si]), int(cols[si])
+        slope_val = float(dense_slope_deg[si])
+        cum_d = float(dense_dist[si])
+        seg_d = 0.0 if idx == 0 else cum_d - waypoints[-1].cumulative_dist_m
+
+        if idx < len(wp_sample_idxs) - 1:
+            ni = wp_sample_idxs[idx + 1]
+            heading = float(np.degrees(np.arctan2(dense_xyz[ni, 1] - y, dense_xyz[ni, 0] - x)) % 360.0)
+        elif idx > 0:
+            heading = waypoints[-1].heading_deg
+        else:
+            heading = 0.0
+
+        label = "START" if idx == 0 else ("GOAL" if idx == len(wp_sample_idxs) - 1 else f"WP {idx}")
+        waypoints.append(
+            Waypoint(
+                index=idx,
+                label=label,
+                row=r,
+                col=c,
+                x=round(x, 3),
+                y=round(y, 3),
+                z=round(z_val, 3),
+                slope_deg=round(slope_val, 2),
+                cumulative_dist_m=round(cum_d, 2),
+                segment_dist_m=round(seg_d, 2),
+                heading_deg=round(heading, 1),
+            )
+        )
+
+    dz_steps = np.diff(dense_z)
+    elev_gain = float(np.sum(dz_steps[dz_steps > 0]))
+    elev_loss = float(-np.sum(dz_steps[dz_steps < 0]))
+
+    return PathChain(
+        grid_cells=grid_cells,
+        waypoints=waypoints,
+        dense_xyz=dense_xyz,
+        dense_dist=dense_dist,
+        dense_slope_deg=dense_slope_deg,
+        total_distance_m=total_len,
+        elevation_gain_m=elev_gain,
+        elevation_loss_m=elev_loss,
+        max_path_slope_deg=float(np.nanmax(dense_slope_deg)),
+        mean_path_slope_deg=float(np.nanmean(dense_slope_deg)),
+    )
+
+
 def export_path_chain(path_chain: PathChain, out_dir: Path) -> tuple[Path, Path]:
     """Export ordered Path Chain waypoints to JSON and CSV for robotics consumption."""
     out_dir.mkdir(parents=True, exist_ok=True)
