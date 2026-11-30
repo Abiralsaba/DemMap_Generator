@@ -35,7 +35,7 @@ from dem_loader import (
     pick_dem_file_dialog,
     resolve_dem_input,
 )
-from path_planner import PathChain, astar_plan, build_path_chain, export_path_chain
+from path_planner import PathChain, astar_plan, build_custom_drawn_path, build_path_chain, export_path_chain
 from terrain_analysis import TerrainAnalysis, analyze_terrain
 from visualizer import (
     launch_interactive_pyvista,
@@ -76,6 +76,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start", type=int, nargs=2, metavar=("ROW", "COL"), default=None, help="Start grid cell (row col).")
     parser.add_argument("--goal", type=int, nargs=2, metavar=("ROW", "COL"), default=None, help="Goal grid cell (row col).")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for synthetic DEM (default: 42).")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=["pin", "drag", "hover"],
+        default="pin",
+        help="Initial interactive mode: pin (drop START->GOAL), drag (left-drag draw), hover (click-move-click draw).",
+    )
     parser.add_argument("--out-dir", type=str, default="outputs", help="Output directory for figures and waypoints.")
     parser.add_argument("--offscreen", action="store_true", help="Skip interactive PyVista window (render files only).")
     parser.add_argument("--gif", action="store_true", help="Also render an animated 3D rover traversal GIF.")
@@ -252,6 +259,34 @@ def main() -> None:
     analysis, path_chain = run_pipeline(dem, args, out_dir, custom_start=start_rc, custom_goal=goal_rc)
 
     if not args.offscreen:
+        def _export_current_route(cur_analysis: TerrainAnalysis, cur_chain: PathChain) -> None:
+            json_p, csv_p = export_path_chain(cur_chain, out_dir)
+            img_2d = render_2d_dem_path_chain(
+                cur_analysis,
+                cur_chain,
+                out_dir / "1_dem_path_chain_2d.png",
+                cmap_name=args.cmap,
+                show_waypoints=args.show_waypoints,
+            )
+            img_3d = render_3d_pyvista_image(
+                cur_analysis,
+                cur_chain,
+                out_dir / "2_terrain_3d_pyvista.png",
+                z_exaggeration=args.z_exag,
+                cmap_name=args.cmap,
+                show_rover=args.rover,
+                show_obstacles=args.show_obstacles,
+                show_waypoints=args.show_waypoints,
+            )
+            img_dash = render_combined_dashboard(
+                cur_analysis,
+                cur_chain,
+                img_3d,
+                out_dir / "3_combined_dashboard.png",
+                cmap_name=args.cmap,
+            )
+            print(f"[Export] Saved {img_2d}, {img_3d}, {img_dash}, {json_p}, {csv_p}")
+
         def _interactive_add_dem() -> Optional[tuple[TerrainAnalysis, PathChain]]:
             picked = pick_dem_file_dialog()
             if picked is None:
@@ -266,7 +301,36 @@ def main() -> None:
             print(f"[Add DEM] Saved '{saved_name}' ({saved_path}) — recomputing 3D terrain & path ...")
             return run_pipeline(new_dem, args, out_dir)
 
-        print("\nLaunching interactive PyVista window (press 'O' or click [+] to add your own DEM) ...")
+        def _interactive_plan_pins(
+            cur_analysis: TerrainAnalysis,
+            pin_start: tuple[int, int],
+            pin_goal: tuple[int, int],
+        ) -> PathChain:
+            print(f"\n[Drop Pins] Planning A* route {pin_start} -> {pin_goal} ...")
+            gp = astar_plan(cur_analysis, start_rc=pin_start, goal_rc=pin_goal)
+            chain = build_path_chain(cur_analysis, gp)
+            export_path_chain(chain, out_dir)
+            print(f"[Drop Pins] Route ready: {chain.total_distance_m:.1f} m | Max slope: {chain.max_path_slope_deg:.1f} deg")
+            return chain
+
+        def _interactive_finish_draw(cur_analysis: TerrainAnalysis, drawn_xy: np.ndarray) -> PathChain:
+            chain = build_custom_drawn_path(cur_analysis, drawn_xy)
+            export_path_chain(chain, out_dir)
+            print(
+                f"\n[Custom Draw] Route built: {chain.total_distance_m:.1f} m | "
+                f"Gain/Loss: +{chain.elevation_gain_m:.1f}m / -{chain.elevation_loss_m:.1f}m | "
+                f"Max slope: {chain.max_path_slope_deg:.1f} deg"
+            )
+            return chain
+
+        print(
+            "\nLaunching interactive PyVista Route Studio:\n"
+            "  [P] Pin Mode    — Left-click START then GOAL on terrain -> auto-plans A* path (Left-drag orbits)\n"
+            "  [D] Drag-Draw   — Left-drag across terrain to draw your own path (Middle: pan, Right: zoom, Shift+Left: orbit)\n"
+            "  [H] Hover-Draw  — Click to start, hover/move mouse across terrain to trace, click again to finish\n"
+            "  [O] Add DEM     — Pick & load your own DEM file live\n"
+            "  [S] Save        — Export current route to PNG + JSON + CSV  |  [C] Clear route\n"
+        )
         launch_interactive_pyvista(
             analysis,
             path_chain,
@@ -275,7 +339,11 @@ def main() -> None:
             show_rover=args.rover,
             show_obstacles=args.show_obstacles,
             show_waypoints=args.show_waypoints,
+            initial_mode=args.mode,
             on_add_dem=_interactive_add_dem,
+            on_plan_pins=_interactive_plan_pins,
+            on_finish_draw=_interactive_finish_draw,
+            on_save_outputs=_export_current_route,
         )
 
 
