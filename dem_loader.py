@@ -1,16 +1,24 @@
-"""DEM input loader and procedural Mars terrain generator.
+"""DEM input loader, custom DEM library manager, and procedural Mars terrain generator.
 
-Handles real DEM files (.npy, .csv, .tif/.tiff) with proper NoData masking,
-or generates a realistic synthetic Martian DEM for immediate testing.
+Supports adding and loading custom DEM files (.tif/.tiff, .asc, .npy, .csv, .png/.jpg)
+with NoData masking, auto-downsampling for large rasters, and a built-in `dems/` catalog.
 """
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+
+SUPPORTED_DEM_EXTENSIONS = (".tif", ".tiff", ".asc", ".grd", ".npy", ".csv", ".txt", ".png", ".jpg", ".jpeg")
+DEM_LIBRARY_DIR = Path(__file__).resolve().parent / "dems"
+DEM_CATALOG_FILE = DEM_LIBRARY_DIR / "catalog.json"
 
 
 @dataclass
@@ -21,8 +29,6 @@ class DEMData:
       - elevation has shape (ny, nx) indexed as elevation[row, col]
       - col -> X axis: x = col * cell_size  (West -> East, 0 .. (nx-1)*cell_size)
       - row -> Y axis: y = row * cell_size  (South -> North, 0 .. (ny-1)*cell_size)
-    Using a single Cartesian (row -> y, col -> x) mapping prevents the classic
-    PyVista DEM bug where the 3D terrain and 2D path are mirrored or rotated 90 deg.
     """
 
     elevation: np.ndarray  # shape (ny, nx), float64, meters (NaN for invalid/nodata)
@@ -51,25 +57,59 @@ class DEMData:
 
 
 def _clean_nodata(arr: np.ndarray, nodata: Optional[float] = None) -> np.ndarray:
-    """Replace NoData sentinels (e.g. -9999, -3.4e38) with NaN and fill isolated holes."""
+    """Replace NoData sentinels (e.g. -9999, -3.4e38) with NaN."""
     z = np.asarray(arr, dtype=np.float64).copy()
     if nodata is not None:
         z[np.isclose(z, nodata)] = np.nan
-    # Common DEM sentinel values
     z[np.abs(z) > 1e6] = np.nan
     z[z < -9000.0] = np.nan
     return z
+
+
+def _load_esri_ascii(file_path: Path) -> tuple[np.ndarray, Optional[float], Optional[float]]:
+    """Parse an ESRI ASCII Grid (.asc / .grd) DEM file."""
+    header: dict[str, float] = {}
+    header_lines = 0
+    with file_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[0].lower() in {
+                "ncols",
+                "nrows",
+                "xllcorner",
+                "yllcorner",
+                "xllcenter",
+                "yllcenter",
+                "cellsize",
+                "nodata_value",
+            }:
+                header[parts[0].lower()] = float(parts[1])
+                header_lines += 1
+            else:
+                break
+
+    arr = np.loadtxt(file_path, skiprows=header_lines, dtype=np.float64)
+    # ESRI ASCII row 0 is North (top); flip vertically so row 0 is South (y=0)
+    arr = np.flipud(arr)
+    cell_size = header.get("cellsize")
+    nodata = header.get("nodata_value")
+    return arr, cell_size, nodata
 
 
 def load_dem(
     path: str | Path,
     cell_size: float = 1.0,
     nodata: Optional[float] = None,
-    downsample: int = 1,
+    downsample: int = 0,
+    max_grid_dim: int = 360,
     z_scale: float = 1.0,
 ) -> DEMData:
-    """Load a DEM from .npy, .csv, or .tif/.tiff/.png."""
-    file_path = Path(path)
+    """Load a DEM from .tif/.tiff, .asc/.grd, .npy, .csv, or heightmap .png/.jpg.
+
+    When downsample == 0 (default), automatically downsamples very large rasters
+    (> max_grid_dim per side) so PyVista rendering and A* planning stay fast.
+    """
+    file_path = Path(path).expanduser()
     if not file_path.exists():
         raise FileNotFoundError(f"DEM file not found: {file_path}")
 
@@ -79,6 +119,12 @@ def load_dem(
 
     if suffix == ".npy":
         arr = np.load(file_path)
+    elif suffix in {".asc", ".grd"}:
+        arr, asc_cs, asc_nd = _load_esri_ascii(file_path)
+        if asc_cs is not None and asc_cs > 0:
+            detected_cell_size = asc_cs
+        if detected_nodata is None and asc_nd is not None:
+            detected_nodata = asc_nd
     elif suffix in {".csv", ".txt"}:
         arr = np.loadtxt(file_path, delimiter="," if suffix == ".csv" else None)
     elif suffix in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
@@ -91,11 +137,9 @@ def load_dem(
                     arr = src.read(1).astype(np.float64)
                     if detected_nodata is None:
                         detected_nodata = src.nodata
-                    # Use pixel resolution if projected in metric CRS
                     res_x, res_y = src.res
-                    if res_x > 0.01 and res_x < 10000:
+                    if 0.01 < res_x < 10000:
                         detected_cell_size = float(0.5 * (res_x + res_y))
-                    # Rasterio row 0 is North (top); flip vertically so row 0 is South (y=0)
                     arr = np.flipud(arr)
             except ImportError:
                 pass
@@ -107,20 +151,197 @@ def load_dem(
             arr = np.asarray(img, dtype=np.float64)
             if arr.ndim == 3:
                 arr = arr[..., 0]
-            # Image row 0 is top; flip to Cartesian (row 0 = y = 0)
             arr = np.flipud(arr)
     else:
-        raise ValueError(f"Unsupported DEM format: {suffix}")
+        raise ValueError(
+            f"Unsupported DEM format '{suffix}'. Supported: {', '.join(SUPPORTED_DEM_EXTENSIONS)}"
+        )
 
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D DEM array, got shape {arr.shape}")
 
     arr = _clean_nodata(arr, nodata=detected_nodata) * z_scale
-    if downsample > 1:
-        arr = arr[::downsample, ::downsample]
-        detected_cell_size *= downsample
 
-    return DEMData(elevation=arr, cell_size=detected_cell_size, name=file_path.name)
+    # Auto-downsample huge rasters so PyVista & A* remain responsive
+    stride = downsample
+    if stride <= 0:
+        largest = max(arr.shape)
+        stride = max(1, int(np.ceil(largest / max_grid_dim))) if largest > max_grid_dim else 1
+
+    if stride > 1:
+        arr = arr[::stride, ::stride]
+        detected_cell_size *= stride
+
+    return DEMData(elevation=arr, cell_size=detected_cell_size, name=file_path.stem)
+
+
+# ---------------------------------------------------------------------------
+# Custom DEM library (`dems/`) + interactive native file picker
+# ---------------------------------------------------------------------------
+
+def _load_catalog() -> dict[str, dict]:
+    if not DEM_CATALOG_FILE.exists():
+        return {}
+    try:
+        return json.loads(DEM_CATALOG_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _save_catalog(catalog: dict[str, dict]) -> None:
+    DEM_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    DEM_CATALOG_FILE.write_text(json.dumps(catalog, indent=2), encoding="utf-8")
+
+
+def list_custom_dems() -> list[dict]:
+    """List all custom DEM maps stored in the `dems/` directory."""
+    DEM_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    catalog = _load_catalog()
+    entries: list[dict] = []
+    seen_files: set[str] = set()
+
+    for key, meta in sorted(catalog.items()):
+        fpath = DEM_LIBRARY_DIR / meta["filename"]
+        if fpath.exists():
+            seen_files.add(meta["filename"])
+            entries.append({"name": key, "path": str(fpath), **meta})
+
+    # Also discover DEM files dropped directly into `dems/`
+    for fpath in sorted(DEM_LIBRARY_DIR.iterdir()):
+        if (
+            fpath.is_file()
+            and fpath.suffix.lower() in SUPPORTED_DEM_EXTENSIONS
+            and fpath.name not in seen_files
+        ):
+            entries.append(
+                {
+                    "name": fpath.stem,
+                    "filename": fpath.name,
+                    "path": str(fpath),
+                    "cell_size": 1.0,
+                    "z_scale": 1.0,
+                    "nodata": None,
+                }
+            )
+    return entries
+
+
+def add_custom_dem(
+    source_path: str | Path,
+    name: Optional[str] = None,
+    cell_size: float = 1.0,
+    z_scale: float = 1.0,
+    nodata: Optional[float] = None,
+) -> tuple[str, Path, DEMData]:
+    """Validate a user DEM file, copy it into `dems/`, and register it in `dems/catalog.json`."""
+    src = Path(source_path).expanduser().resolve()
+    if not src.exists():
+        raise FileNotFoundError(f"Cannot add DEM — file not found: {src}")
+    if src.suffix.lower() not in SUPPORTED_DEM_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported DEM file '{src.name}'. Supported formats: {', '.join(SUPPORTED_DEM_EXTENSIONS)}"
+        )
+
+    # Validate before copying
+    dem = load_dem(src, cell_size=cell_size, z_scale=z_scale, nodata=nodata)
+    valid_count = int(np.isfinite(dem.elevation).sum())
+    if valid_count < 25:
+        raise ValueError(f"DEM '{src.name}' has too few valid elevation pixels ({valid_count}).")
+
+    DEM_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
+    clean_name = (name or src.stem).strip().replace(" ", "_")
+    dest = DEM_LIBRARY_DIR / f"{clean_name}{src.suffix.lower()}"
+
+    if src != dest.resolve():
+        shutil.copy2(src, dest)
+
+    catalog = _load_catalog()
+    catalog[clean_name] = {
+        "filename": dest.name,
+        "cell_size": float(dem.cell_size),
+        "z_scale": float(z_scale),
+        "nodata": nodata,
+        "shape": [dem.ny, dem.nx],
+        "elev_min": round(float(np.nanmin(dem.elevation)), 3),
+        "elev_max": round(float(np.nanmax(dem.elevation)), 3),
+    }
+    _save_catalog(catalog)
+    dem.name = clean_name
+    return clean_name, dest, dem
+
+
+def resolve_dem_input(dem_arg: str) -> tuple[Path, dict]:
+    """Resolve `--dem` from either a file path or a saved name inside `dems/`."""
+    candidate = Path(dem_arg).expanduser()
+    if candidate.exists() and candidate.is_file():
+        return candidate, {}
+
+    # Check catalog or filename inside `dems/`
+    for entry in list_custom_dems():
+        if entry["name"].lower() == dem_arg.lower() or entry["filename"].lower() == dem_arg.lower():
+            return Path(entry["path"]), entry
+
+    direct_in_lib = DEM_LIBRARY_DIR / dem_arg
+    if direct_in_lib.exists() and direct_in_lib.is_file():
+        return direct_in_lib, {}
+
+    available = [e["name"] for e in list_custom_dems()]
+    hint = f" Available in dems/: {', '.join(available)}" if available else " (dems/ is currently empty — use --add-dem)"
+    raise FileNotFoundError(f"DEM '{dem_arg}' not found as a file or saved map.{hint}")
+
+
+def pick_dem_file_dialog() -> Optional[Path]:
+    """Open a native OS file picker so anyone can select their own DEM file.
+
+    Uses AppleScript (`osascript`) on macOS so it never conflicts with VTK/PyVista's
+    Cocoa event loop, `tkinter.filedialog` on Linux/Windows, and falls back to a
+    terminal path prompt if no GUI is available.
+    """
+    if sys.platform == "darwin":
+        script = (
+            'POSIX path of (choose file with prompt '
+            '"Select a DEM map (.tif, .tiff, .asc, .npy, .csv, .png, .jpg)")'
+        )
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            chosen = proc.stdout.strip()
+            if proc.returncode == 0 and chosen:
+                return Path(chosen)
+            return None
+        except OSError:
+            pass
+
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askopenfilename(
+            title="Select a DEM map file",
+            filetypes=[
+                ("DEM files", "*.tif *.tiff *.asc *.grd *.npy *.csv *.txt *.png *.jpg *.jpeg"),
+                ("GeoTIFF", "*.tif *.tiff"),
+                ("ESRI ASCII Grid", "*.asc *.grd"),
+                ("NumPy / CSV", "*.npy *.csv *.txt"),
+                ("Heightmap Image", "*.png *.jpg *.jpeg"),
+                ("All files", "*.*"),
+            ],
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception:
+        try:
+            typed = input("Enter path to your DEM file (.tif/.asc/.npy/.csv/.png) [blank to cancel]: ").strip()
+            return Path(typed).expanduser() if typed else None
+        except EOFError:
+            return None
 
 
 def generate_mars_dem(
@@ -143,7 +364,7 @@ def generate_mars_dem(
         2.8 * np.sin(2.0 * np.pi * xn * 1.0 + 0.4) * np.cos(2.0 * np.pi * yn * 0.85 - 0.3)
         + 2.0 * np.sin(2.0 * np.pi * (xn * 1.2 - yn * 0.9) + 1.1)
         + 0.8 * np.cos(2.0 * np.pi * (xn * 1.9 + yn * 1.7))
-        + 5.5 * xn  # gentle ~2 deg regional uphill slope toward goal
+        + 5.5 * xn
     )
 
     # 2. Central rocky ridge (steep flanks with a clear traversable saddle pass at yn ~ 0.58)
@@ -154,7 +375,6 @@ def generate_mars_dem(
 
     # 3. Impact craters with realistic steep inner walls and raised rims
     craters = [
-        # (cx_frac, cy_frac, radius_frac, depth_m, rim_height_m)
         (0.28, 0.30, 0.10, 4.6, 1.3),
         (0.73, 0.33, 0.11, 5.2, 1.6),
         (0.27, 0.76, 0.085, 3.8, 1.1),
@@ -194,7 +414,5 @@ def generate_mars_dem(
         ) / 8.0
     z += 0.85 * smooth
 
-    # Shift minimum elevation to ~0 m for clean visualization
     z -= np.nanmin(z)
-
     return DEMData(elevation=z, cell_size=cell_size, name="Mars Jezero-Style Synthetic DEM")
