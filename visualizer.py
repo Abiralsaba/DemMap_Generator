@@ -290,6 +290,7 @@ def _populate_3d_scene(
     show_waypoints: bool = False,
     show_labels: bool = True,
     top_down_2d: bool = False,
+    camera_position: Optional[list] = None,
 ) -> dict:
     """Add terrain mesh, smooth glowing path, START/GOAL markers, and optional rover.
 
@@ -388,7 +389,9 @@ def _populate_3d_scene(
     cz = 0.5 * (b[4] + b[5])
     span = float(max(b[1] - b[0], b[3] - b[2]))
 
-    if top_down_2d:
+    if camera_position is not None and not top_down_2d:
+        plotter.camera_position = camera_position
+    elif top_down_2d:
         plotter.camera_position = [
             (cx, cy, cz + span * 1.85),
             (cx, cy, cz),
@@ -419,6 +422,7 @@ def render_3d_pyvista_image(
     show_rover: bool = False,
     show_obstacles: bool = False,
     show_waypoints: bool = False,
+    camera_position: Optional[list] = None,
 ) -> Path:
     """Render a crisp offscreen 3D PyVista screenshot of the terrain + glowing path."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -439,6 +443,7 @@ def render_3d_pyvista_image(
         show_waypoints=show_waypoints,
         show_labels=True,
         top_down_2d=False,
+        camera_position=camera_position,
     )
     plotter.add_text(
         f"3D DEM Terrain & Autonomous Path  |  Length: {path_chain.total_distance_m:.1f} m  |  Max Slope: {path_chain.max_path_slope_deg:.1f} deg",
@@ -955,6 +960,7 @@ def launch_interactive_pyvista(
     show_obstacles: bool = False,
     show_waypoints: bool = False,
     initial_mode: str = "pin",
+    camera_position: Optional[list] = None,
     on_add_dem: Optional[Callable[[], Optional[tuple[TerrainAnalysis, PathChain]]]] = None,
     on_plan_pins: Optional[Callable[[TerrainAnalysis, tuple[int, int], tuple[int, int]], PathChain]] = None,
     on_finish_draw: Optional[Callable[[TerrainAnalysis, np.ndarray], PathChain]] = None,
@@ -1297,6 +1303,7 @@ def launch_interactive_pyvista(
             show_waypoints=show_waypoints,
             show_labels=True,
             top_down_2d=False,
+            camera_position=camera_position if cur_analysis is analysis else None,
         )
         state["terrain_actor"] = scene["terrain_actor"]
         state["path_actors"] = scene["path_actors"]
