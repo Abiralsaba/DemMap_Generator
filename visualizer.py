@@ -162,7 +162,7 @@ def _add_glowing_path(
     plotter: pv.Plotter,
     analysis: TerrainAnalysis,
     path_chain: PathChain,
-    z_exaggeration: float = 1.4,
+    z_exaggeration: float = 1.0,
 ) -> list[pv.Actor]:
     """Render a sleek zoom-invariant fiery red-orange + bright yellow core terrain-hugging path.
 
@@ -282,7 +282,7 @@ def _populate_3d_scene(
     plotter: pv.Plotter,
     analysis: TerrainAnalysis,
     path_chain: Optional[PathChain],
-    z_exaggeration: float = 1.4,
+    z_exaggeration: float = 1.0,
     cmap_name: str = "terrain",
     rover_progress_idx: Optional[int] = None,
     show_rover: bool = False,
@@ -414,7 +414,7 @@ def render_3d_pyvista_image(
     analysis: TerrainAnalysis,
     path_chain: PathChain,
     out_path: Path,
-    z_exaggeration: float = 1.4,
+    z_exaggeration: float = 1.0,
     cmap_name: str = "terrain",
     show_rover: bool = False,
     show_obstacles: bool = False,
@@ -689,7 +689,7 @@ def record_rover_gif(
     analysis: TerrainAnalysis,
     path_chain: PathChain,
     out_path: Path,
-    z_exaggeration: float = 1.4,
+    z_exaggeration: float = 1.0,
     cmap_name: str = "terrain",
     num_frames: int = 48,
 ) -> Path:
@@ -949,7 +949,7 @@ def _build_corner_menu_actors(
 def launch_interactive_pyvista(
     analysis: TerrainAnalysis,
     path_chain: PathChain,
-    z_exaggeration: float = 1.4,
+    z_exaggeration: float = 1.0,
     cmap_name: str = "terrain",
     show_rover: bool = True,
     show_obstacles: bool = False,
