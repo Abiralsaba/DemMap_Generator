@@ -62,6 +62,46 @@ def _nearest_traversable(mask: np.ndarray, rc: tuple[int, int]) -> tuple[int, in
     return (int(free_r[idx]), int(free_c[idx]))
 
 
+def pick_default_start_goal(analysis: TerrainAnalysis) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Select well-separated START and GOAL inside the largest connected traversable component.
+
+    Guarantees default path generation succeeds even on real DEM mosaics with NoData corners
+    or isolated mountain/canyon islands.
+    """
+    free = np.isfinite(analysis.cost_map)
+    ny, nx = free.shape
+    vis = np.zeros_like(free)
+    best_comp: list[tuple[int, int]] = []
+
+    for r in range(ny):
+        for c in range(nx):
+            if free[r, c] and not vis[r, c]:
+                stack = [(r, c)]
+                vis[r, c] = True
+                comp: list[tuple[int, int]] = []
+                while stack:
+                    cr, cc = stack.pop()
+                    comp.append((cr, cc))
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < ny and 0 <= nc < nx and free[nr, nc] and not vis[nr, nc]:
+                            vis[nr, nc] = True
+                            stack.append((nr, nc))
+                if len(comp) > len(best_comp):
+                    best_comp = comp
+
+    if len(best_comp) < 2:
+        raise RuntimeError("No traversable terrain region found! Try increasing --max-slope.")
+
+    pts = np.asarray(best_comp, dtype=np.int32)
+    target_start = np.array([int(ny * 0.14), int(nx * 0.12)])
+    target_goal = np.array([int(ny * 0.84), int(nx * 0.88)])
+
+    si = int(np.argmin(np.sum((pts - target_start) ** 2, axis=1)))
+    gi = int(np.argmin(np.sum((pts - target_goal) ** 2, axis=1)))
+    return (int(pts[si, 0]), int(pts[si, 1])), (int(pts[gi, 0]), int(pts[gi, 1]))
+
+
 def astar_plan(
     analysis: TerrainAnalysis,
     start_rc: tuple[int, int],
@@ -243,7 +283,7 @@ def _smooth_grid_path(
     return pts
 
 
-def _resample_catmull_rom(xy: np.ndarray, spacing_m: float = 0.35) -> np.ndarray:
+def _resample_catmull_rom(xy: np.ndarray, spacing_m: float = 0.35, ctrl_spacing_m: float = 4.0) -> np.ndarray:
     """Resample a 2D polyline uniformly along arc length using centripetal Catmull-Rom splines."""
     if len(xy) < 2:
         return xy.copy()
@@ -255,7 +295,7 @@ def _resample_catmull_rom(xy: np.ndarray, spacing_m: float = 0.35) -> np.ndarray
     if total_len < 1e-6:
         return xy.copy()
 
-    n_ctrl = max(8, int(round(total_len / 4.0)))
+    n_ctrl = max(8, min(140, int(round(total_len / max(ctrl_spacing_m, 1.0)))))
     ctrl_s = np.linspace(0.0, total_len, n_ctrl)
     ctrl_x = np.interp(ctrl_s, cum, xy[:, 0])
     ctrl_y = np.interp(ctrl_s, cum, xy[:, 1])
@@ -314,7 +354,8 @@ def build_path_chain(
     # 2. Smooth the full A* path organically around obstacles and resample via Catmull-Rom
     raw_xy = np.column_stack([grid_cells[:, 1] * cs, grid_cells[:, 0] * cs]).astype(np.float64)
     smoothed_xy = _smooth_grid_path(raw_xy, blocked=blocked, cell_size=cs)
-    dense_xy = _resample_catmull_rom(smoothed_xy, spacing_m=resample_spacing_m)
+    eff_spacing = max(resample_spacing_m, cs * 0.35)
+    dense_xy = _resample_catmull_rom(smoothed_xy, spacing_m=eff_spacing, ctrl_spacing_m=max(4.0, cs * 3.5))
 
     # Clamp to DEM bounds and bilinearly sample exact surface elevation
     dense_xy[:, 0] = np.clip(dense_xy[:, 0], 0.0, (dem.nx - 1) * cs)
@@ -435,7 +476,8 @@ def build_custom_drawn_path(
         nxt[1:-1] = 0.25 * smoothed[:-2] + 0.50 * smoothed[1:-1] + 0.25 * smoothed[2:]
         smoothed = nxt
 
-    dense_xy = _resample_catmull_rom(smoothed, spacing_m=resample_spacing_m)
+    eff_spacing = max(resample_spacing_m, cs * 0.35)
+    dense_xy = _resample_catmull_rom(smoothed, spacing_m=eff_spacing, ctrl_spacing_m=max(4.0, cs * 3.5))
     dense_xy[:, 0] = np.clip(dense_xy[:, 0], 0.0, (dem.nx - 1) * cs)
     dense_xy[:, 1] = np.clip(dense_xy[:, 1], 0.0, (dem.ny - 1) * cs)
     dense_z = sample_elevation(dem, dense_xy[:, 0], dense_xy[:, 1])
