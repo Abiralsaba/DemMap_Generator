@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import matplotlib
 import matplotlib.colors as mcolors
@@ -629,51 +629,115 @@ def launch_interactive_pyvista(
     show_rover: bool = True,
     show_obstacles: bool = False,
     show_waypoints: bool = False,
+    on_add_dem: Optional[Callable[[], Optional[tuple[TerrainAnalysis, PathChain]]]] = None,
 ) -> None:
-    """Open an interactive PyVista 3D terrain window with smooth glowing path & optional rover slider."""
+    """Open an interactive PyVista 3D terrain window with live 'Add DEM' button/shortcut."""
     plotter = pv.Plotter(window_size=(1440, 900), title="PyVista — DEM 3D Terrain & Autonomous Path")
     plotter.set_background("#0c1424", top="#1b2b44")
 
-    rover_3d, rover_base = _populate_3d_scene(
-        plotter,
-        analysis,
-        path_chain,
-        z_exaggeration=z_exaggeration,
-        cmap_name=cmap_name,
-        rover_progress_idx=0,
-        show_rover=show_rover,
-        show_obstacles=show_obstacles,
-        show_waypoints=show_waypoints,
-        show_labels=True,
-        top_down_2d=False,
-    )
-    plotter.add_text("LEFT-drag: rotate  |  MIDDLE-drag: pan  |  RIGHT-drag: zoom", position="upper_left", font_size=11, color="#f8fafc")
-    telemetry_actor = plotter.add_text("", position="upper_right", font_size=10, color="#93c5fd")
-    plotter.add_axes(color="#e2e8f0")
+    state: dict = {
+        "analysis": analysis,
+        "path_chain": path_chain,
+        "rover_3d": None,
+        "rover_base": None,
+        "telemetry_actor": None,
+    }
 
-    if show_rover and rover_3d is not None and rover_base is not None:
-        def update_rover(value: float) -> None:
-            max_idx = len(path_chain.dense_xyz) - 2
-            idx = int(np.clip(round(value * max_idx), 0, max_idx))
-            T = rover_transform_matrix(
-                analysis,
-                path_chain.dense_xyz[idx, :2],
-                path_chain.dense_xyz[idx + 1, :2],
-                z_exaggeration=z_exaggeration,
-            )
-            posed = rover_base.copy()
-            posed.transform(T, inplace=True)
-            rover_3d.mapper.dataset.deep_copy(posed)
+    def render_scene() -> None:
+        plotter.clear_actors()
+        cur_analysis: TerrainAnalysis = state["analysis"]
+        cur_chain: PathChain = state["path_chain"]
 
-            dist = path_chain.dense_dist[idx]
-            elev = path_chain.dense_xyz[idx, 2]
-            slp = path_chain.dense_slope_deg[idx]
-            telemetry_actor.SetText(
-                3,
-                f"Rover: {dist:.1f} / {path_chain.total_distance_m:.1f} m  |  "
+        rover_3d, rover_base = _populate_3d_scene(
+            plotter,
+            cur_analysis,
+            cur_chain,
+            z_exaggeration=z_exaggeration,
+            cmap_name=cmap_name,
+            rover_progress_idx=0,
+            show_rover=show_rover,
+            show_obstacles=show_obstacles,
+            show_waypoints=show_waypoints,
+            show_labels=True,
+            top_down_2d=False,
+        )
+        state["rover_3d"] = rover_3d
+        state["rover_base"] = rover_base
+
+        controls_hint = "Press 'O' or click [+] to Add DEM  |  LEFT-drag: rotate  |  MIDDLE-drag: pan  |  RIGHT-drag: zoom"
+        plotter.add_text(controls_hint, position="upper_left", font_size=10.5, color="#f8fafc")
+        plotter.add_text(
+            f"DEM: {cur_analysis.dem.name}  |  Length: {cur_chain.total_distance_m:.1f} m  |  Max Slope: {cur_chain.max_path_slope_deg:.1f} deg",
+            position="upper_right",
+            font_size=10,
+            color="#93c5fd",
+        )
+        state["telemetry_actor"] = plotter.add_text("", position="lower_left", font_size=9.5, color="#fde68a")
+        plotter.add_axes(color="#e2e8f0")
+        plotter.render()
+
+    def update_rover(value: float) -> None:
+        rover_3d = state["rover_3d"]
+        rover_base = state["rover_base"]
+        if not show_rover or rover_3d is None or rover_base is None:
+            return
+        cur_analysis: TerrainAnalysis = state["analysis"]
+        cur_chain: PathChain = state["path_chain"]
+        max_idx = len(cur_chain.dense_xyz) - 2
+        idx = int(np.clip(round(value * max_idx), 0, max_idx))
+        T = rover_transform_matrix(
+            cur_analysis,
+            cur_chain.dense_xyz[idx, :2],
+            cur_chain.dense_xyz[idx + 1, :2],
+            z_exaggeration=z_exaggeration,
+        )
+        posed = rover_base.copy()
+        posed.transform(T, inplace=True)
+        rover_3d.mapper.dataset.deep_copy(posed)
+
+        dist = cur_chain.dense_dist[idx]
+        elev = cur_chain.dense_xyz[idx, 2]
+        slp = cur_chain.dense_slope_deg[idx]
+        if state["telemetry_actor"] is not None:
+            state["telemetry_actor"].SetText(
+                0,
+                f"Rover: {dist:.1f} / {cur_chain.total_distance_m:.1f} m  |  "
                 f"Elev: {elev:.1f} m  |  Slope: {slp:.1f} deg",
             )
 
+    def handle_add_dem(_flag: bool = True) -> None:
+        if on_add_dem is None:
+            return
+        try:
+            result = on_add_dem()
+            if result is None:
+                return
+            state["analysis"], state["path_chain"] = result
+            render_scene()
+            update_rover(0.0)
+        except Exception as exc:
+            print(f"[Add DEM] Failed to load DEM: {exc}")
+            if state["telemetry_actor"] is not None:
+                state["telemetry_actor"].SetText(0, f"Add DEM error: {exc}")
+                plotter.render()
+
+    render_scene()
+
+    if on_add_dem is not None:
+        plotter.add_key_event("o", handle_add_dem)
+        plotter.add_checkbox_button_widget(
+            callback=handle_add_dem,
+            value=False,
+            position=(20.0, 22.0),
+            size=34,
+            border_size=3,
+            color_on="#00e676",
+            color_off="#ff5500",
+            background_color="#111827",
+        )
+        plotter.add_text("Add DEM (O)", position=(64, 28), font_size=10, color="#f8fafc")
+
+    if show_rover:
         plotter.add_slider_widget(
             callback=update_rover,
             rng=[0.0, 1.0],
