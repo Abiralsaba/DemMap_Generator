@@ -88,9 +88,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         type=str,
-        choices=["pin", "drag", "hover"],
+        choices=["pin", "drag", "hover", "orbit"],
         default="pin",
-        help="Initial interactive mode: pin (drop START->GOAL), drag (left-drag draw), hover (click-move-click draw).",
+        help="Initial interactive mode: pin (1st click START -> 2nd click GOAL), drag (left-drag draw), hover (click-move-click), orbit (rotate).",
     )
     parser.add_argument("--out-dir", type=str, default="outputs", help="Output directory for figures and waypoints.")
     parser.add_argument("--offscreen", action="store_true", help="Skip interactive PyVista window (render files only).")
