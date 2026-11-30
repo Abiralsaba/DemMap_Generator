@@ -7,6 +7,7 @@ import heapq
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -102,24 +103,15 @@ def pick_default_start_goal(analysis: TerrainAnalysis) -> tuple[tuple[int, int],
     return (int(pts[si, 0]), int(pts[si, 1])), (int(pts[gi, 0]), int(pts[gi, 1]))
 
 
-def astar_plan(
-    analysis: TerrainAnalysis,
-    start_rc: tuple[int, int],
-    goal_rc: tuple[int, int],
-) -> np.ndarray:
-    """8-connected A* planner on the DEM traversability cost map.
-
-    Returns an (M, 2) array of (row, col) grid indices from start to goal.
-    """
-    cost_map = analysis.cost_map
-    z = analysis.dem.elevation
-    cs = analysis.dem.cell_size
+def _run_astar_grid(
+    z: np.ndarray,
+    cost_map: np.ndarray,
+    cs: float,
+    start: tuple[int, int],
+    goal: tuple[int, int],
+) -> Optional[np.ndarray]:
+    """Core 8-connected A* search over finite cells of `cost_map`."""
     ny, nx = cost_map.shape
-
-    blocked = ~np.isfinite(cost_map)
-    start = _nearest_traversable(blocked, start_rc)
-    goal = _nearest_traversable(blocked, goal_rc)
-
     neighbors = [
         (-1, 0, cs),
         (1, 0, cs),
@@ -137,7 +129,7 @@ def astar_plan(
     closed = np.zeros((ny, nx), dtype=bool)
 
     g_score[start] = 0.0
-    h0 = np.hypot(goal[0] - start[0], goal[1] - start[1]) * cs
+    h0 = float(np.hypot(goal[0] - start[0], goal[1] - start[1])) * cs
     open_heap: list[tuple[float, float, int, int]] = [(h0, 0.0, start[0], start[1])]
 
     gr, gc = goal
@@ -162,7 +154,6 @@ def astar_plan(
             if not np.isfinite(cell_cost):
                 continue
 
-            # 3D step distance weighted by average terrain traversability cost
             dz = z[nr, nc] - z_curr
             step_3d = float(np.hypot(step_xy, dz))
             avg_cost = 0.5 * (cost_map[r, c] + cell_cost)
@@ -176,12 +167,8 @@ def astar_plan(
                 heapq.heappush(open_heap, (tentative_g + h, tentative_g, nr, nc))
 
     if not found:
-        raise RuntimeError(
-            f"No traversable path found from {start} to {goal}. "
-            "Try increasing --max-slope or adjusting start/goal."
-        )
+        return None
 
-    # Reconstruct path
     path: list[tuple[int, int]] = []
     r, c = goal
     while r != -1 and c != -1:
@@ -193,6 +180,48 @@ def astar_plan(
 
     path.reverse()
     return np.asarray(path, dtype=np.int32)
+
+
+def astar_plan(
+    analysis: TerrainAnalysis,
+    start_rc: tuple[int, int],
+    goal_rc: tuple[int, int],
+    allow_soft_fallback: bool = True,
+) -> np.ndarray:
+    """8-connected A* planner on the DEM traversability cost map.
+
+    First plans strictly within traversable (`slope <= max_slope`) cells.
+    If start/goal are separated by a steep cliff/mesa wall and `allow_soft_fallback`
+    is True, retries with a heavy steep-slope penalty over all valid DEM pixels so
+    interactive pin-drops always find the safest possible descent/route.
+    """
+    cost_map = analysis.cost_map
+    z = analysis.dem.elevation
+    cs = analysis.dem.cell_size
+
+    blocked = ~np.isfinite(cost_map)
+    start = _nearest_traversable(blocked, start_rc)
+    goal = _nearest_traversable(blocked, goal_rc)
+
+    result = _run_astar_grid(z, cost_map, cs, start, goal)
+    if result is not None:
+        return result
+
+    if allow_soft_fallback:
+        valid = np.isfinite(z) & np.isfinite(analysis.slope_deg)
+        slope_ratio = np.clip(analysis.slope_deg / max(analysis.max_slope_deg, 1e-6), 0.0, 5.0)
+        soft_cost = 1.0 + 4.5 * (slope_ratio**2) + 80.0 * np.maximum(0.0, slope_ratio - 1.0) ** 3
+        soft_cost[~valid] = np.inf
+        s2 = _nearest_traversable(~valid, start_rc)
+        g2 = _nearest_traversable(~valid, goal_rc)
+        fallback = _run_astar_grid(z, soft_cost, cs, s2, g2)
+        if fallback is not None:
+            return fallback
+
+    raise RuntimeError(
+        f"No traversable path found from {start} to {goal}. "
+        "Try increasing --max-slope or adjusting start/goal."
+    )
 
 
 def _segment_clear(blocked: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> bool:
