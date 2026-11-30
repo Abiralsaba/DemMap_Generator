@@ -651,6 +651,208 @@ def record_rover_gif(
     return out_path
 
 
+def _make_2d_rect_actor(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    fill_rgb: tuple[float, float, float],
+    opacity: float = 0.88,
+    border_rgb: Optional[tuple[float, float, float]] = None,
+) -> list:
+    """Create crisp normalized-viewport [0..1] 2D panel (+ optional border) actors."""
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    from vtkmodules.vtkRenderingCore import vtkActor2D, vtkCoordinate, vtkPolyDataMapper2D
+
+    coord = vtkCoordinate()
+    coord.SetCoordinateSystemToNormalizedViewport()
+
+    pts = vtkPoints()
+    pts.InsertNextPoint(x0, y0, 0.0)
+    pts.InsertNextPoint(x1, y0, 0.0)
+    pts.InsertNextPoint(x1, y1, 0.0)
+    pts.InsertNextPoint(x0, y1, 0.0)
+
+    quad = vtkCellArray()
+    quad.InsertNextCell(4)
+    for i in range(4):
+        quad.InsertCellPoint(i)
+
+    pd = vtkPolyData()
+    pd.SetPoints(pts)
+    pd.SetPolys(quad)
+
+    mapper = vtkPolyDataMapper2D()
+    mapper.SetInputData(pd)
+    mapper.SetTransformCoordinate(coord)
+
+    fill_actor = vtkActor2D()
+    fill_actor.SetMapper(mapper)
+    fill_actor.GetProperty().SetColor(*fill_rgb)
+    fill_actor.GetProperty().SetOpacity(opacity)
+    actors = [fill_actor]
+
+    if border_rgb is not None:
+        lines = vtkCellArray()
+        lines.InsertNextCell(5)
+        for i in (0, 1, 2, 3, 0):
+            lines.InsertCellPoint(i)
+        bpd = vtkPolyData()
+        bpd.SetPoints(pts)
+        bpd.SetLines(lines)
+        bmapper = vtkPolyDataMapper2D()
+        bmapper.SetInputData(bpd)
+        bmapper.SetTransformCoordinate(coord)
+        bactor = vtkActor2D()
+        bactor.SetMapper(bmapper)
+        bactor.GetProperty().SetColor(*border_rgb)
+        bactor.GetProperty().SetLineWidth(1.5)
+        actors.append(bactor)
+
+    return actors
+
+
+def _make_2d_dot_actor(
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    rgb: tuple[float, float, float],
+    segments: int = 18,
+) -> object:
+    """Create a small crisp filled circle in normalized viewport [0..1] coordinates."""
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    from vtkmodules.vtkRenderingCore import vtkActor2D, vtkCoordinate, vtkPolyDataMapper2D
+
+    coord = vtkCoordinate()
+    coord.SetCoordinateSystemToNormalizedViewport()
+
+    pts = vtkPoints()
+    angles = np.linspace(0.0, 2.0 * np.pi, segments, endpoint=False)
+    for a in angles:
+        pts.InsertNextPoint(cx + rx * np.cos(a), cy + ry * np.sin(a), 0.0)
+
+    poly = vtkCellArray()
+    poly.InsertNextCell(segments)
+    for i in range(segments):
+        poly.InsertCellPoint(i)
+
+    pd = vtkPolyData()
+    pd.SetPoints(pts)
+    pd.SetPolys(poly)
+
+    mapper = vtkPolyDataMapper2D()
+    mapper.SetInputData(pd)
+    mapper.SetTransformCoordinate(coord)
+
+    actor = vtkActor2D()
+    actor.SetMapper(mapper)
+    actor.GetProperty().SetColor(*rgb)
+    actor.GetProperty().SetOpacity(1.0)
+    return actor
+
+
+def _make_2d_text_actor(
+    text: str,
+    x: float,
+    y: float,
+    font_size: int = 13,
+    rgb: tuple[float, float, float] = (0.95, 0.97, 0.99),
+    bold: bool = False,
+) -> object:
+    """Create a 2D text actor anchored at normalized viewport (x, y)."""
+    from vtkmodules.vtkRenderingCore import vtkTextActor
+
+    ta = vtkTextActor()
+    ta.SetInput(text)
+    ta.GetPositionCoordinate().SetCoordinateSystemToNormalizedViewport()
+    ta.GetPositionCoordinate().SetValue(x, y)
+    tp = ta.GetTextProperty()
+    tp.SetFontFamilyToArial()
+    tp.SetFontSize(font_size)
+    tp.SetBold(1 if bold else 0)
+    tp.SetColor(*rgb)
+    tp.SetVerticalJustificationToCentered()
+    return ta
+
+
+def _build_corner_menu_actors(
+    plotter: pv.Plotter,
+    expanded: bool,
+    active_mode: str,
+    has_add_dem: bool = True,
+) -> tuple[list, tuple[float, float, float, float], list[tuple[str, tuple[float, float, float, float]]]]:
+    """Build the top-right 3-dot corner menu (collapsed by default, expands on click).
+
+    Returns (actors, toggle_box, menu_item_boxes) in normalized viewport [0..1] coordinates.
+    """
+    ren = plotter.renderer
+    actors: list = []
+
+    # 3-dot button in top-right corner
+    bx0, by0, bx1, by1 = 0.946, 0.932, 0.988, 0.984
+    btn_fill = (0.12, 0.20, 0.34) if expanded else (0.07, 0.11, 0.18)
+    btn_border = (0.22, 0.74, 0.97) if expanded else (0.35, 0.45, 0.58)
+    for a in _make_2d_rect_actor(bx0, by0, bx1, by1, fill_rgb=btn_fill, opacity=0.92, border_rgb=btn_border):
+        ren.AddViewProp(a)
+        actors.append(a)
+
+    # 3 crisp horizontal dots centered inside the corner button
+    cx_mid = 0.5 * (bx0 + bx1)
+    cy_mid = 0.5 * (by0 + by1)
+    for dx in (-0.010, 0.0, 0.010):
+        dot = _make_2d_dot_actor(cx_mid + dx, cy_mid, rx=0.0028, ry=0.0046, rgb=(0.95, 0.97, 1.0))
+        ren.AddViewProp(dot)
+        actors.append(dot)
+
+    item_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    if expanded:
+        items: list[tuple[str, str, tuple[float, float, float], bool]] = [
+            ("pin", "Drop Pins: START -> GOAL (P)", (0.00, 0.90, 0.46), active_mode == "pin"),
+            ("drag", "Freehand Drag-Draw (D)", (1.00, 0.35, 0.05), active_mode == "drag"),
+            ("hover", "Hover-Draw Route (H)", (1.00, 0.80, 0.22), active_mode == "hover"),
+        ]
+        if has_add_dem:
+            items.append(("add_dem", "+ Add Your Own DEM (O)", (0.22, 0.74, 0.97), False))
+        items.append(("save", "Save Route Outputs (S)", (0.78, 0.84, 0.92), False))
+        items.append(("clear", "Clear Route & Pins (C)", (0.97, 0.35, 0.38), False))
+
+        mx0, mx1 = 0.765, 0.988
+        row_h = 0.048
+        pad = 0.008
+        top_y = by0 - 0.010
+        bot_y = top_y - len(items) * row_h - 2 * pad
+
+        # Dropdown panel background
+        for a in _make_2d_rect_actor(mx0, bot_y, mx1, top_y, fill_rgb=(0.06, 0.09, 0.16), opacity=0.94, border_rgb=(0.24, 0.34, 0.48)):
+            ren.AddViewProp(a)
+            actors.append(a)
+
+        for i, (action_id, label, dot_rgb, is_active) in enumerate(items):
+            ry1 = top_y - pad - i * row_h
+            ry0 = ry1 - row_h
+            item_boxes.append((action_id, (mx0, ry0, mx1, ry1)))
+
+            if is_active:
+                for a in _make_2d_rect_actor(mx0 + 0.005, ry0 + 0.004, mx1 - 0.005, ry1 - 0.004, fill_rgb=(0.14, 0.24, 0.38), opacity=0.92, border_rgb=dot_rgb):
+                    ren.AddViewProp(a)
+                    actors.append(a)
+
+            cy = 0.5 * (ry0 + ry1)
+            dot = _make_2d_dot_actor(mx0 + 0.016, cy, rx=0.0038, ry=0.0062, rgb=dot_rgb)
+            ren.AddViewProp(dot)
+            actors.append(dot)
+
+            txt_rgb = (1.0, 1.0, 1.0) if is_active else (0.88, 0.92, 0.97)
+            ta = _make_2d_text_actor(label, x=mx0 + 0.028, y=cy, font_size=13, rgb=txt_rgb, bold=is_active)
+            ren.AddViewProp(ta)
+            actors.append(ta)
+
+    return actors, (bx0, by0, bx1, by1), item_boxes
+
+
 def launch_interactive_pyvista(
     analysis: TerrainAnalysis,
     path_chain: PathChain,
@@ -665,17 +867,17 @@ def launch_interactive_pyvista(
     on_finish_draw: Optional[Callable[[TerrainAnalysis, np.ndarray], PathChain]] = None,
     on_save_outputs: Optional[Callable[[TerrainAnalysis, PathChain], None]] = None,
 ) -> None:
-    """Open an interactive PyVista 3D terrain window with:
-      - Pin Mode (P): Left-click START then GOAL on terrain -> auto-generates A* glowing path (drag still orbits)
-      - Drag-Draw Mode (D): Left-drag across terrain to draw your own route live (Middle: pan, Right: zoom, Shift+Left: orbit)
-      - Hover-Draw Mode (H): Click once to start, move/hover cursor across terrain to trace, click again to finish
+    """Open an interactive PyVista 3D terrain window with a collapsible top-right 3-dot menu:
+      - Drop Pins (P): Left-click START then GOAL on terrain -> auto-generates A* glowing path (drag orbits)
+      - Drag-Draw (D): Left-drag across terrain to draw your own route live (Middle: pan, Right: zoom, Shift+Left: orbit)
+      - Hover-Draw (H): Click once to start, hover/move cursor across terrain to trace, click again to finish
       - Add DEM (O): Pick and load any custom DEM file live
       - Save (S) / Clear (C): Export current route to PNG/JSON/CSV or clear pins & path
     """
     from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
     from vtkmodules.vtkRenderingCore import vtkCellPicker
 
-    plotter = pv.Plotter(window_size=(1440, 900), title="PyVista — Interactive DEM 3D Terrain & Route Studio")
+    plotter = pv.Plotter(window_size=(1440, 900), title="PyVista — DEM 3D Terrain & Route Studio")
     plotter.set_background("#0c1424", top="#1b2b44")
 
     picker = vtkCellPicker()
@@ -686,58 +888,70 @@ def launch_interactive_pyvista(
         "analysis": analysis,
         "path_chain": path_chain,
         "mode": initial_mode if initial_mode in {"pin", "drag", "hover"} else "pin",
+        "menu_open": False,
+        "menu_actors": [],
+        "menu_toggle_box": (0.946, 0.932, 0.988, 0.984),
+        "menu_item_boxes": [],
         "terrain_actor": None,
         "path_actors": [],
         "pin_actors": [],
         "preview_actor": None,
         "rover_3d": None,
         "rover_base": None,
-        "mode_actor": None,
-        "info_actor": None,
-        "status_actor": None,
+        "hud_title": None,
+        "hud_sub": None,
         "pending_start_rc": None,
         "press_pos": None,
+        "suppress_left_orbit": False,
         "is_dragging": False,
         "is_hovering": False,
         "stroke_xy": [],
     }
 
-    def _mode_banner() -> str:
+    def _mode_title() -> str:
         m = state["mode"]
         if m == "pin":
-            return (
-                "MODE [P]: DROP PINS (Left-click START -> GOAL to auto-plan  |  Left-drag: orbit)  |  "
-                "D: Drag-Draw  H: Hover-Draw  O: Add DEM  S: Save  C: Clear"
-            )
+            return "Drop Pins Mode  |  Left-click START -> GOAL  |  Drag to orbit"
         if m == "drag":
-            return (
-                "MODE [D]: DRAG-DRAW (LEFT-drag: draw route  |  MIDDLE-drag: pan  |  RIGHT-drag: zoom  |  Shift+Left: orbit)  |  "
-                "P: Pins  H: Hover  O: Add DEM  S: Save"
-            )
+            return "Drag-Draw Mode  |  LEFT-drag: draw route  |  MIDDLE-drag: pan  |  RIGHT-drag: zoom  |  Shift+Left: orbit"
+        return "Hover-Draw Mode  |  Click to start -> Hover to trace -> Click to finish"
+
+    def _default_sub() -> str:
+        cur_analysis: TerrainAnalysis = state["analysis"]
+        cur_chain: Optional[PathChain] = state["path_chain"]
+        if cur_chain is None:
+            return f"DEM: {cur_analysis.dem.name}  |  No active route"
+        warn = "  [STEEP!]" if cur_chain.max_path_slope_deg > cur_analysis.max_slope_deg else ""
         return (
-            "MODE [H]: HOVER-DRAW (Click to start -> Hover mouse to trace -> Click to finish)  |  "
-            "P: Pins  D: Drag-Draw  O: Add DEM  S: Save  C: Clear"
+            f"DEM: {cur_analysis.dem.name}  |  Length: {cur_chain.total_distance_m:.1f} m  |  "
+            f"Max Slope: {cur_chain.max_path_slope_deg:.1f} deg{warn}"
         )
 
     def _set_status(msg: str) -> None:
-        if state["status_actor"] is not None:
-            state["status_actor"].SetText(0, msg)
+        if state["hud_sub"] is not None:
+            state["hud_sub"].SetInput(msg)
 
     def _refresh_hud() -> None:
-        if state["mode_actor"] is not None:
-            state["mode_actor"].SetText(2, _mode_banner())
-        cur_analysis: TerrainAnalysis = state["analysis"]
-        cur_chain: Optional[PathChain] = state["path_chain"]
-        if state["info_actor"] is not None:
-            if cur_chain is not None:
-                warn = "  [STEEP!]" if cur_chain.max_path_slope_deg > cur_analysis.max_slope_deg else ""
-                state["info_actor"].SetText(
-                    3,
-                    f"DEM: {cur_analysis.dem.name}  |  Length: {cur_chain.total_distance_m:.1f} m  |  "
-                    f"Max Slope: {cur_chain.max_path_slope_deg:.1f} deg{warn}",
-                )
-            else:
-                state["info_actor"].SetText(3, f"DEM: {cur_analysis.dem.name}  |  No active route")
+        if state["hud_title"] is not None:
+            state["hud_title"].SetInput(_mode_title())
+        if state["hud_sub"] is not None:
+            state["hud_sub"].SetInput(_default_sub())
+
+    def _rebuild_menu() -> None:
+        for a in state["menu_actors"]:
+            try:
+                plotter.renderer.RemoveViewProp(a)
+            except Exception:
+                pass
+        actors, toggle_box, item_boxes = _build_corner_menu_actors(
+            plotter,
+            expanded=state["menu_open"],
+            active_mode=state["mode"],
+            has_add_dem=on_add_dem is not None,
+        )
+        state["menu_actors"] = actors
+        state["menu_toggle_box"] = toggle_box
+        state["menu_item_boxes"] = item_boxes
 
     def _remove_actors(key: str) -> None:
         for act in state[key]:
@@ -839,7 +1053,7 @@ def launch_interactive_pyvista(
             start_rc = state["pending_start_rc"]
             goal_rc = (row, col)
             state["pending_start_rc"] = None
-            _set_status("Computing autonomous A* path between START and GOAL ...")
+            _set_status("Computing autonomous A* route between START and GOAL ...")
             plotter.render()
             try:
                 if on_plan_pins is not None:
@@ -851,7 +1065,7 @@ def launch_interactive_pyvista(
                     new_chain = build_path_chain(cur_analysis, gp)
                 _draw_active_route(new_chain)
                 _set_status(
-                    f"Auto-planned route: {new_chain.total_distance_m:.1f} m  |  "
+                    f"Auto-planned: {new_chain.total_distance_m:.1f} m  |  "
                     f"Max slope: {new_chain.max_path_slope_deg:.1f} deg  |  Press 'S' to export"
                 )
                 plotter.render()
@@ -900,7 +1114,7 @@ def launch_interactive_pyvista(
             return
         px, py, _ = picked
         cs = state["analysis"].dem.cell_size
-        min_step = max(1.0, cs * 1.2)
+        min_step = max(1.0, cs * 1.1)
         if not state["stroke_xy"]:
             state["stroke_xy"].append((px, py))
             z_g = float(sample_elevation(state["analysis"].dem, np.array([px]), np.array([py]))[0]) * z_exaggeration
@@ -917,6 +1131,7 @@ def launch_interactive_pyvista(
         plotter.clear_actors()
         state["path_actors"] = []
         state["pin_actors"] = []
+        state["menu_actors"] = []
         state["preview_actor"] = None
         state["pending_start_rc"] = None
         state["is_dragging"] = False
@@ -947,16 +1162,16 @@ def launch_interactive_pyvista(
         picker.InitializePickList()
         picker.AddPickList(state["terrain_actor"])
 
-        state["mode_actor"] = plotter.add_text(_mode_banner(), position="upper_left", font_size=9.5, color="#f8fafc")
-        state["info_actor"] = plotter.add_text("", position="upper_right", font_size=9.5, color="#93c5fd")
-        state["status_actor"] = plotter.add_text(
-            "Ready — click START then GOAL (Pin mode) or press D / H to draw your own route.",
-            position="lower_left",
-            font_size=9.5,
-            color="#fde68a",
-        )
+        # Clean top-left 2-line HUD (never collides with bottom-left axes or bottom colorbar!)
+        hud_t = _make_2d_text_actor(_mode_title(), x=0.015, y=0.968, font_size=14, rgb=(0.97, 0.98, 1.0), bold=True)
+        hud_s = _make_2d_text_actor(_default_sub(), x=0.015, y=0.938, font_size=12, rgb=(0.58, 0.78, 0.99), bold=False)
+        plotter.renderer.AddViewProp(hud_t)
+        plotter.renderer.AddViewProp(hud_s)
+        state["hud_title"] = hud_t
+        state["hud_sub"] = hud_s
+
         plotter.add_axes(color="#e2e8f0")
-        _refresh_hud()
+        _rebuild_menu()
         plotter.render()
 
     def update_rover(value: float) -> None:
@@ -989,31 +1204,31 @@ def launch_interactive_pyvista(
 
     def set_mode(new_mode: str) -> None:
         state["mode"] = new_mode
+        state["menu_open"] = False
         state["pending_start_rc"] = None
         state["is_dragging"] = False
         state["is_hovering"] = False
         state["stroke_xy"] = []
         _clear_preview()
         _remove_actors("pin_actors")
+        _rebuild_menu()
         _refresh_hud()
-        if new_mode == "pin":
-            _set_status("Pin Mode: Left-click START then GOAL on terrain (Left-drag still orbits).")
-        elif new_mode == "drag":
-            _set_status("Drag-Draw Mode: Hold Left-drag on terrain to draw your own path (Shift+Left orbits).")
-        else:
-            _set_status("Hover-Draw Mode: Click once on terrain, move/hover to trace, click again to finish.")
         plotter.render()
 
     def handle_clear() -> None:
+        state["menu_open"] = False
         state["pending_start_rc"] = None
         state["is_dragging"] = False
         state["is_hovering"] = False
         state["stroke_xy"] = []
+        _rebuild_menu()
         _draw_active_route(None)
         _set_status("Cleared route & pins.")
         plotter.render()
 
     def handle_save() -> None:
+        state["menu_open"] = False
+        _rebuild_menu()
         cur_chain: Optional[PathChain] = state["path_chain"]
         if cur_chain is None:
             _set_status("No route to save yet — drop pins or draw a route first.")
@@ -1027,7 +1242,10 @@ def launch_interactive_pyvista(
                 _set_status(f"Save error: {exc}")
         plotter.render()
 
-    def handle_add_dem(_flag: bool = True) -> None:
+    def handle_add_dem() -> None:
+        state["menu_open"] = False
+        _rebuild_menu()
+        plotter.render()
         if on_add_dem is None:
             return
         try:
@@ -1042,63 +1260,114 @@ def launch_interactive_pyvista(
             _set_status(f"Add DEM error: {exc}")
             plotter.render()
 
+    def _hit_box(nx: float, ny: float, box: tuple[float, float, float, float]) -> bool:
+        return box[0] <= nx <= box[2] and box[1] <= ny <= box[3]
+
+    def _handle_menu_click(screen_x: int, screen_y: int) -> bool:
+        w, h = plotter.renderer.GetSize()
+        if w <= 0 or h <= 0:
+            return False
+        nx = screen_x / float(w)
+        ny = screen_y / float(h)
+
+        # Toggle 3-dot corner button
+        if _hit_box(nx, ny, state["menu_toggle_box"]):
+            state["menu_open"] = not state["menu_open"]
+            _rebuild_menu()
+            plotter.render()
+            return True
+
+        # Check expanded menu items
+        if state["menu_open"]:
+            for action_id, box in state["menu_item_boxes"]:
+                if _hit_box(nx, ny, box):
+                    if action_id in {"pin", "drag", "hover"}:
+                        set_mode(action_id)
+                    elif action_id == "add_dem":
+                        handle_add_dem()
+                    elif action_id == "save":
+                        handle_save()
+                    elif action_id == "clear":
+                        handle_clear()
+                    return True
+            # Click outside dropdown closes menu without dropping a pin
+            state["menu_open"] = False
+            _rebuild_menu()
+            plotter.render()
+            return True
+
+        return False
+
     render_scene()
 
-    # Custom TrackballCamera style intercepting left-mouse events for Pin / Drag-Draw / Hover-Draw
+    # Attach observers directly to VTK interactor (`iren`), NOT `style`!
+    # Priority +10 runs BEFORE TrackballCamera; priority -10 cancels orbit cleanly when consuming Left-drag/menu clicks.
     style = vtkInteractorStyleTrackballCamera()
     iren = plotter.iren.interactor
     iren.SetInteractorStyle(style)
 
-    def on_left_press(obj, _event) -> None:
+    def on_left_press_pre(_caller, _event) -> None:
         x, y = iren.GetEventPosition()
         shift = bool(iren.GetShiftKey())
-        mode = state["mode"]
+        state["suppress_left_orbit"] = False
 
+        # 1. Check 3-dot corner menu first
+        if _handle_menu_click(x, y):
+            state["suppress_left_orbit"] = True
+            state["press_pos"] = None
+            return
+
+        mode = state["mode"]
+        # 2. Drag-Draw mode: consume Left-drag for drawing (unless Shift is held to orbit)
         if mode == "drag" and not shift:
             picked = _pick_terrain_xy(x, y)
             if picked is not None:
+                state["suppress_left_orbit"] = True
                 state["is_dragging"] = True
                 state["stroke_xy"] = []
                 _append_stroke_point(x, y)
                 _set_status("Drawing custom route ... release mouse button to finish.")
                 return
-        elif mode == "hover" and not shift:
-            state["press_pos"] = (x, y)
-            if state["is_hovering"]:
-                _finalize_stroke()
-                state["press_pos"] = None
-                return
-            obj.OnLeftButtonDown()
-            return
-        else:
-            state["press_pos"] = (x, y)
 
-        obj.OnLeftButtonDown()
-
-    def on_mouse_move(obj, _event) -> None:
-        x, y = iren.GetEventPosition()
-        if state["is_dragging"] or state["is_hovering"]:
-            _append_stroke_point(x, y)
-            return
-        obj.OnMouseMove()
-
-    def on_left_release(obj, _event) -> None:
-        x, y = iren.GetEventPosition()
-        mode = state["mode"]
-
-        if state["is_dragging"]:
-            _append_stroke_point(x, y)
+        # 3. Hover-Draw mode: second click finishes the hover trace without orbiting
+        if mode == "hover" and not shift and state["is_hovering"]:
+            state["suppress_left_orbit"] = True
+            state["press_pos"] = None
             _finalize_stroke()
             return
 
-        obj.OnLeftButtonUp()
+        # Otherwise allow normal orbit on drag, and record press_pos to detect short click (< 6px)
+        state["press_pos"] = (x, y)
+
+    def on_left_press_post(_caller, _event) -> None:
+        if state["suppress_left_orbit"] and style.GetState() != 0:
+            style.EndRotate()
+            style.EndSpin()
+            style.EndPan()
+
+    def on_mouse_move(_caller, _event) -> None:
+        if state["is_dragging"] or state["is_hovering"]:
+            x, y = iren.GetEventPosition()
+            _append_stroke_point(x, y)
+
+    def on_left_release(_caller, _event) -> None:
+        x, y = iren.GetEventPosition()
+        if state["suppress_left_orbit"]:
+            state["suppress_left_orbit"] = False
+            if state["is_dragging"]:
+                _append_stroke_point(x, y)
+                _finalize_stroke()
+            return
+
         press = state["press_pos"]
         state["press_pos"] = None
         if press is None:
             return
-        if float(np.hypot(x - press[0], y - press[1])) >= 6.0:
-            return  # User orbited the camera rather than clicking
+        click_tol = max(12.0, 0.008 * max(plotter.renderer.GetSize()))
+        if float(np.hypot(x - press[0], y - press[1])) >= click_tol:
+            return  # User orbited camera
 
+        mode = state["mode"]
         if mode == "pin":
             _handle_pin_click(x, y)
         elif mode == "hover" and not state["is_hovering"]:
@@ -1110,9 +1379,10 @@ def launch_interactive_pyvista(
                 _set_status("Hover-drawing active — move mouse over terrain to trace, click again to finish.")
                 plotter.render()
 
-    style.AddObserver("LeftButtonPressEvent", on_left_press)
-    style.AddObserver("MouseMoveEvent", on_mouse_move)
-    style.AddObserver("LeftButtonReleaseEvent", on_left_release)
+    iren.AddObserver("LeftButtonPressEvent", on_left_press_pre, 10.0)
+    iren.AddObserver("LeftButtonPressEvent", on_left_press_post, -10.0)
+    iren.AddObserver("MouseMoveEvent", on_mouse_move, 10.0)
+    iren.AddObserver("LeftButtonReleaseEvent", on_left_release, 10.0)
 
     # Keyboard shortcuts
     plotter.add_key_event("p", lambda: set_mode("pin"))
@@ -1123,36 +1393,14 @@ def launch_interactive_pyvista(
     if on_add_dem is not None:
         plotter.add_key_event("o", handle_add_dem)
 
-    # Compact on-screen clickable buttons along the left edge
-    btn_specs = [
-        ("Pin (P)", (16.0, 142.0), "#00e676", lambda _v: set_mode("pin")),
-        ("Drag (D)", (16.0, 102.0), "#ff5500", lambda _v: set_mode("drag")),
-        ("Hover (H)", (16.0, 62.0), "#ffca3a", lambda _v: set_mode("hover")),
-    ]
-    if on_add_dem is not None:
-        btn_specs.append(("Add DEM (O)", (16.0, 22.0), "#38bdf8", handle_add_dem))
-
-    for label, pos, col, cb in btn_specs:
-        plotter.add_checkbox_button_widget(
-            callback=cb,
-            value=False,
-            position=pos,
-            size=28,
-            border_size=2,
-            color_on=col,
-            color_off=col,
-            background_color="#111827",
-        )
-        plotter.add_text(label, position=(int(pos[0]) + 36, int(pos[1]) + 5), font_size=9, color="#f8fafc")
-
     if show_rover:
         plotter.add_slider_widget(
             callback=update_rover,
             rng=[0.0, 1.0],
             value=0.0,
             title="Rover Progress",
-            pointa=(0.04, 0.24),
-            pointb=(0.24, 0.24),
+            pointa=(0.04, 0.16),
+            pointb=(0.24, 0.16),
             style="modern",
             color="#ffca3a",
         )
