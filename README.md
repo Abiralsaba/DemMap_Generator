@@ -16,9 +16,10 @@ Click the **`•••` (3-dot) menu** in the **top-right corner** to expand all
 
 | Shortcut | Menu Item | How to Use |
 |---|---|---|
-| **`P`** | **Drop Pins: START -> GOAL** *(default)* | Left-click **START**, then left-click **GOAL** on the 3D terrain → automatically generates the smooth glowing A\* route. Left-drag still orbits. |
-| **`D`** | **Freehand Drag-Draw** | **LEFT-drag** across the 3D terrain to draw your own path live. **MIDDLE-drag**: pan, **RIGHT-drag**: zoom, **Shift+Left-drag**: orbit. |
-| **`H`** | **Hover-Draw Route** | Click once on the terrain, **move/hover** your cursor across the terrain to trace a route without holding the mouse button, click again to finish. |
+| **`P`** | **Drop Pins: 1st Start -> 2nd End** *(default)* | 1st touchpad/left click drops **START**, 2nd click drops **GOAL** → automatically generates the smooth glowing A\* route. |
+| **`D`** | **Freehand Drag-Draw** | Press & drag across the 3D terrain to draw your own route live; release anywhere to stop and build the smooth route. |
+| **`H`** | **Hover-Draw Route** | 1st click starts tracing, move/hover your cursor across the terrain without holding, 2nd click stops and builds the route. |
+| **`V`** | **Orbit / Rotate View** | Left-drag rotates freely *(in every mode: Right-drag or `Shift`+Left-drag rotates, `Ctrl`/Middle-drag pans, Scroll zooms)*. |
 | **`O`** | **+ Add Your Own DEM** | Opens a native file picker, saves your DEM into `dems/`, and reloads the 3D terrain & route live. |
 | **`S`** | **Save Route Outputs** | Exports the current route (auto-planned or hand-drawn) to `outputs/` (2D PNG, 3D PNG, Dashboard PNG, `path_chain.json`, `path_chain.csv`). |
 | **`C`** | **Clear Route & Pins** | Clears current pins and route. |
