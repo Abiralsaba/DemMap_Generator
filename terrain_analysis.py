@@ -26,7 +26,7 @@ class TerrainAnalysis:
 
 
 def _local_std_3x3(arr: np.ndarray) -> np.ndarray:
-    """Compute 3x3 neighborhood standard deviation using pure NumPy."""
+    """Compute 3x3 neighborhood standard deviation using pure NumPy (NaN-safe, warning-free)."""
     padded = np.pad(arr, pad_width=1, mode="edge")
     neighbors = [
         padded[dy : dy + arr.shape[0], dx : dx + arr.shape[1]]
@@ -34,7 +34,16 @@ def _local_std_3x3(arr: np.ndarray) -> np.ndarray:
         for dx in range(3)
     ]
     stack = np.stack(neighbors, axis=0)
-    return np.nanstd(stack, axis=0)
+    valid_cnt = np.sum(np.isfinite(stack), axis=0)
+    out = np.full(arr.shape, np.nan, dtype=np.float64)
+    has_data = valid_cnt > 0
+    if np.any(has_data):
+        valid_cols = stack[:, has_data]
+        mean = np.nansum(valid_cols, axis=0) / valid_cnt[has_data]
+        diff = np.where(np.isfinite(valid_cols), valid_cols - mean[None, :], 0.0)
+        var = np.sum(diff * diff, axis=0) / valid_cnt[has_data]
+        out[has_data] = np.sqrt(var)
+    return out
 
 
 def _dilate_mask(mask: np.ndarray, radius_cells: int) -> np.ndarray:
