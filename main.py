@@ -35,9 +35,17 @@ from dem_loader import (
     pick_dem_file_dialog,
     resolve_dem_input,
 )
-from path_planner import PathChain, astar_plan, build_custom_drawn_path, build_path_chain, export_path_chain
+from path_planner import (
+    PathChain,
+    astar_plan,
+    build_custom_drawn_path,
+    build_path_chain,
+    export_path_chain,
+    pick_default_start_goal,
+)
 from terrain_analysis import TerrainAnalysis, analyze_terrain
 from visualizer import (
+    compute_auto_z_exag,
     launch_interactive_pyvista,
     record_rover_gif,
     render_2d_dem_path_chain,
@@ -59,13 +67,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dem-name", type=str, default=None, help="Optional saved name when using --add-dem.")
     parser.add_argument("--list-dems", action="store_true", help="List all custom DEM maps saved in dems/ and exit.")
     parser.add_argument("--browse", action="store_true", help="Open a file picker to load a DEM map directly.")
-    parser.add_argument("--dem", type=str, default=None, help="DEM file path OR saved map name from dems/.")
+    parser.add_argument("--dem", type=str, default=None, help="DEM file path, folder (e.g. DEM-2), or saved map name from dems/.")
+    parser.add_argument("--synthetic", action="store_true", help="Force synthetic DEM even if dems/DEM-2 is present.")
     parser.add_argument("--size", type=int, default=160, help="Grid size for synthetic DEM (default: 160).")
     parser.add_argument("--cell-size", type=float, default=1.0, help="Meters per DEM pixel (default: 1.0).")
     parser.add_argument("--nodata", type=float, default=None, help="Optional NoData sentinel value for custom DEM.")
-    parser.add_argument("--downsample", type=int, default=0, help="Downsample stride (0 = auto for >360px rasters).")
+    parser.add_argument("--downsample", type=int, default=0, help="Downsample stride (0 = auto for >420px rasters).")
     parser.add_argument("--z-scale", type=float, default=1.0, help="Multiply raw DEM elevations by this factor (default: 1.0).")
-    parser.add_argument("--z-exag", type=float, default=1.4, help="Visual vertical exaggeration in 3D PyVista (default: 1.4).")
+    parser.add_argument("--z-exag", type=float, default=None, help="Visual vertical exaggeration in 3D PyVista (default: auto).")
     parser.add_argument("--cmap", type=str, choices=["terrain", "mars"], default="terrain", help="Terrain elevation colormap (default: terrain).")
     parser.add_argument("--show-obstacles", action="store_true", help="Overlay semi-transparent red hazard masks in 3D.")
     parser.add_argument("--show-waypoints", action="store_true", help="Show intermediate WP 1..N markers instead of START/GOAL only.")
@@ -136,8 +145,12 @@ def run_pipeline(
     obs_pct = 100.0 * float(analysis.obstacle_mask.mean())
     print(f"      Detected {obs_pct:.1f}% non-traversable obstacle area (max terrain slope: {np.nanmax(analysis.slope_deg):.1f} deg)")
 
-    start_rc = custom_start if custom_start is not None else (int(dem.ny * 0.14), int(dem.nx * 0.12))
-    goal_rc = custom_goal if custom_goal is not None else (int(dem.ny * 0.84), int(dem.nx * 0.88))
+    if custom_start is None or custom_goal is None:
+        auto_start, auto_goal = pick_default_start_goal(analysis)
+        start_rc = custom_start if custom_start is not None else auto_start
+        goal_rc = custom_goal if custom_goal is not None else auto_goal
+    else:
+        start_rc, goal_rc = custom_start, custom_goal
     print(f"[3/5] Planning traversable route via A* from {start_rc} -> {goal_rc} ...")
     grid_path = astar_plan(analysis, start_rc=start_rc, goal_rc=goal_rc)
     print(f"      Raw A* grid path: {len(grid_path)} cells")
@@ -152,7 +165,10 @@ def run_pipeline(
         f"Max slope: {path_chain.max_path_slope_deg:.1f} deg"
     )
 
-    print("[5/5] Rendering PyVista 3D terrain, 2D DEM map, and combined dashboard ...")
+    # Auto-pick vertical exaggeration if user didn't override --z-exag
+    z_exag = args.z_exag if args.z_exag is not None else compute_auto_z_exag(analysis)
+
+    print(f"[5/5] Rendering PyVista 3D terrain (z_exag={z_exag:.1f}x), 2D DEM map, and combined dashboard ...")
     img_2d = render_2d_dem_path_chain(
         analysis,
         path_chain,
@@ -164,7 +180,7 @@ def run_pipeline(
         analysis,
         path_chain,
         out_dir / "2_terrain_3d_pyvista.png",
-        z_exaggeration=args.z_exag,
+        z_exaggeration=z_exag,
         cmap_name=args.cmap,
         show_rover=args.rover,
         show_obstacles=args.show_obstacles,
@@ -190,7 +206,7 @@ def run_pipeline(
             analysis,
             path_chain,
             out_dir / "4_rover_simulation.gif",
-            z_exaggeration=args.z_exag,
+            z_exaggeration=z_exag,
             cmap_name=args.cmap,
         )
         print(f"      Saved: {gif_path}")
@@ -251,15 +267,29 @@ def main() -> None:
         if meta.get("name"):
             dem.name = str(meta["name"])
     else:
-        print(f"[1/5] Generating synthetic DEM ({args.size}x{args.size}, {args.cell_size} m/px) ...")
-        dem = generate_mars_dem(size=args.size, cell_size=args.cell_size, seed=args.seed)
+        default_dem2 = Path(__file__).resolve().parent / "dems" / "DEM-2" / "com_dem.vrt"
+        if not args.synthetic and default_dem2.exists():
+            print(f"[1/5] Loading DEM-2 mosaic from {default_dem2} ...")
+            dem = load_dem(
+                default_dem2,
+                cell_size=args.cell_size,
+                nodata=args.nodata,
+                downsample=args.downsample,
+                z_scale=args.z_scale,
+            )
+            dem.name = "DEM-2 (com_dem.vrt)"
+        else:
+            print(f"[1/5] Generating synthetic DEM ({args.size}x{args.size}, {args.cell_size} m/px) ...")
+            dem = generate_mars_dem(size=args.size, cell_size=args.cell_size, seed=args.seed)
 
     start_rc = tuple(args.start) if args.start else None
     goal_rc = tuple(args.goal) if args.goal else None
     analysis, path_chain = run_pipeline(dem, args, out_dir, custom_start=start_rc, custom_goal=goal_rc)
+    z_exag_live = args.z_exag if args.z_exag is not None else compute_auto_z_exag(analysis)
 
     if not args.offscreen:
         def _export_current_route(cur_analysis: TerrainAnalysis, cur_chain: PathChain) -> None:
+            cur_z_exag = args.z_exag if args.z_exag is not None else compute_auto_z_exag(cur_analysis)
             json_p, csv_p = export_path_chain(cur_chain, out_dir)
             img_2d = render_2d_dem_path_chain(
                 cur_analysis,
@@ -272,7 +302,7 @@ def main() -> None:
                 cur_analysis,
                 cur_chain,
                 out_dir / "2_terrain_3d_pyvista.png",
-                z_exaggeration=args.z_exag,
+                z_exaggeration=cur_z_exag,
                 cmap_name=args.cmap,
                 show_rover=args.rover,
                 show_obstacles=args.show_obstacles,
@@ -334,7 +364,7 @@ def main() -> None:
         launch_interactive_pyvista(
             analysis,
             path_chain,
-            z_exaggeration=args.z_exag,
+            z_exaggeration=z_exag_live,
             cmap_name=args.cmap,
             show_rover=args.rover,
             show_obstacles=args.show_obstacles,
