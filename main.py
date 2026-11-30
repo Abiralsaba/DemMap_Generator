@@ -45,7 +45,6 @@ from path_planner import (
 )
 from terrain_analysis import TerrainAnalysis, analyze_terrain
 from visualizer import (
-    compute_auto_z_exag,
     launch_interactive_pyvista,
     record_rover_gif,
     render_2d_dem_path_chain,
@@ -74,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--nodata", type=float, default=None, help="Optional NoData sentinel value for custom DEM.")
     parser.add_argument("--downsample", type=int, default=0, help="Downsample stride (0 = auto for >420px rasters).")
     parser.add_argument("--z-scale", type=float, default=1.0, help="Multiply raw DEM elevations by this factor (default: 1.0).")
-    parser.add_argument("--z-exag", type=float, default=None, help="Visual vertical exaggeration in 3D PyVista (default: auto).")
+    parser.add_argument("--z-exag", type=float, default=1.0, help="Visual vertical exaggeration in 3D PyVista (default: 1.0 = true 1:1 scale).")
     parser.add_argument("--cmap", type=str, choices=["terrain", "mars"], default="terrain", help="Terrain elevation colormap (default: terrain).")
     parser.add_argument("--show-obstacles", action="store_true", help="Overlay semi-transparent red hazard masks in 3D.")
     parser.add_argument("--show-waypoints", action="store_true", help="Show intermediate WP 1..N markers instead of START/GOAL only.")
@@ -165,10 +164,9 @@ def run_pipeline(
         f"Max slope: {path_chain.max_path_slope_deg:.1f} deg"
     )
 
-    # Auto-pick vertical exaggeration if user didn't override --z-exag
-    z_exag = args.z_exag if args.z_exag is not None else compute_auto_z_exag(analysis)
+    z_exag = float(args.z_exag)
 
-    print(f"[5/5] Rendering PyVista 3D terrain (z_exag={z_exag:.1f}x), 2D DEM map, and combined dashboard ...")
+    print(f"[5/5] Rendering PyVista 3D terrain (z_exag={z_exag:.1f}x, true 1:1 scale), 2D DEM map, and combined dashboard ...")
     img_2d = render_2d_dem_path_chain(
         analysis,
         path_chain,
@@ -285,11 +283,11 @@ def main() -> None:
     start_rc = tuple(args.start) if args.start else None
     goal_rc = tuple(args.goal) if args.goal else None
     analysis, path_chain = run_pipeline(dem, args, out_dir, custom_start=start_rc, custom_goal=goal_rc)
-    z_exag_live = args.z_exag if args.z_exag is not None else compute_auto_z_exag(analysis)
+    z_exag_live = float(args.z_exag)
 
     if not args.offscreen:
         def _export_current_route(cur_analysis: TerrainAnalysis, cur_chain: PathChain) -> None:
-            cur_z_exag = args.z_exag if args.z_exag is not None else compute_auto_z_exag(cur_analysis)
+            cur_z_exag = float(args.z_exag)
             json_p, csv_p = export_path_chain(cur_chain, out_dir)
             img_2d = render_2d_dem_path_chain(
                 cur_analysis,
