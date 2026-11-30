@@ -16,7 +16,7 @@ from typing import Optional
 
 import numpy as np
 
-SUPPORTED_DEM_EXTENSIONS = (".tif", ".tiff", ".asc", ".grd", ".npy", ".csv", ".txt", ".png", ".jpg", ".jpeg")
+SUPPORTED_DEM_EXTENSIONS = (".vrt", ".tif", ".tiff", ".asc", ".grd", ".npy", ".csv", ".txt", ".png", ".jpg", ".jpeg")
 DEM_LIBRARY_DIR = Path(__file__).resolve().parent / "dems"
 DEM_CATALOG_FILE = DEM_LIBRARY_DIR / "catalog.json"
 
@@ -96,15 +96,120 @@ def _load_esri_ascii(file_path: Path) -> tuple[np.ndarray, Optional[float], Opti
     return arr, cell_size, nodata
 
 
+def _load_vrt_mosaic(
+    vrt_path: Path,
+    downsample: int = 0,
+    max_grid_dim: int = 480,
+) -> tuple[np.ndarray, float, Optional[float]]:
+    """Load a GDAL Virtual Raster (.vrt) mosaic in pure Python (no GDAL install required)."""
+    import xml.etree.ElementTree as ET
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = None
+    tree = ET.parse(vrt_path)
+    root = tree.getroot()
+
+    full_w = int(root.attrib["rasterXSize"])
+    full_h = int(root.attrib["rasterYSize"])
+
+    # Parse pixel size from GeoTransform: x0, dx, rot1, y0, rot2, dy
+    gt_elem = root.find("GeoTransform")
+    base_dx = 1.0
+    if gt_elem is not None and gt_elem.text:
+        vals = [float(v.strip()) for v in gt_elem.text.split(",")]
+        if len(vals) >= 6:
+            base_dx = 0.5 * (abs(vals[1]) + abs(vals[5]))
+
+    stride = downsample
+    if stride <= 0:
+        largest = max(full_w, full_h)
+        stride = max(1, int(np.ceil(largest / max_grid_dim))) if largest > max_grid_dim else 1
+
+    out_w = max(1, int(round(full_w / stride)))
+    out_h = max(1, int(round(full_h / stride)))
+    scale_x = out_w / float(full_w)
+    scale_y = out_h / float(full_h)
+
+    band = root.find("VRTRasterBand")
+    if band is None:
+        raise ValueError(f"No VRTRasterBand found in {vrt_path}")
+
+    band_nodata_elem = band.find("NoDataValue")
+    band_nodata = float(band_nodata_elem.text) if band_nodata_elem is not None and band_nodata_elem.text else None
+
+    canvas = np.full((out_h, out_w), np.nan, dtype=np.float64)
+    vrt_dir = vrt_path.parent
+
+    sources = list(band.findall("ComplexSource")) + list(band.findall("SimpleSource"))
+    for src in sources:
+        fn_elem = src.find("SourceFilename")
+        if fn_elem is None or not fn_elem.text:
+            continue
+        rel = fn_elem.attrib.get("relativeToVRT", "1") == "1"
+        src_path = (vrt_dir / fn_elem.text) if rel else Path(fn_elem.text)
+        if not src_path.exists():
+            continue
+
+        dst_rect = src.find("DstRect")
+        src_rect = src.find("SrcRect")
+        if dst_rect is None:
+            continue
+
+        dx0 = float(dst_rect.attrib["xOff"])
+        dy0 = float(dst_rect.attrib["yOff"])
+        dw = float(dst_rect.attrib["xSize"])
+        dh = float(dst_rect.attrib["ySize"])
+
+        ox0 = max(0, int(round(dx0 * scale_x)))
+        oy0 = max(0, int(round(dy0 * scale_y)))
+        ox1 = min(out_w, int(round((dx0 + dw) * scale_x)))
+        oy1 = min(out_h, int(round((dy0 + dh) * scale_y)))
+        tw, th = ox1 - ox0, oy1 - oy0
+        if tw <= 0 or th <= 0:
+            continue
+
+        src_nd_elem = src.find("NODATA")
+        src_nd = float(src_nd_elem.text) if src_nd_elem is not None and src_nd_elem.text else band_nodata
+
+        try:
+            with Image.open(src_path) as im:
+                if src_rect is not None:
+                    sx0 = int(round(float(src_rect.attrib["xOff"])))
+                    sy0 = int(round(float(src_rect.attrib["yOff"])))
+                    sw = int(round(float(src_rect.attrib["xSize"])))
+                    sh = int(round(float(src_rect.attrib["ySize"])))
+                    if (sx0, sy0, sw, sh) != (0, 0, im.width, im.height):
+                        im = im.crop((sx0, sy0, sx0 + sw, sy0 + sh))
+                im_resized = im.resize((tw, th), resample=Image.NEAREST)
+                tile = np.asarray(im_resized, dtype=np.float64)
+                if tile.ndim == 3:
+                    tile = tile[..., 0]
+        except Exception:
+            continue
+
+        tile = _clean_nodata(tile, nodata=src_nd)
+        tile[tile < -1000.0] = np.nan
+
+        valid_mask = np.isfinite(tile)
+        region = canvas[oy0:oy1, ox0:ox1]
+        region[valid_mask] = tile[valid_mask]
+        canvas[oy0:oy1, ox0:ox1] = region
+
+    # VRT row 0 is North (top); flip vertically so row 0 is South (y=0)
+    canvas = np.flipud(canvas)
+    eff_cell_size = base_dx * (full_w / float(out_w))
+    return canvas, eff_cell_size, band_nodata
+
+
 def load_dem(
     path: str | Path,
     cell_size: float = 1.0,
     nodata: Optional[float] = None,
     downsample: int = 0,
-    max_grid_dim: int = 360,
+    max_grid_dim: int = 420,
     z_scale: float = 1.0,
 ) -> DEMData:
-    """Load a DEM from .tif/.tiff, .asc/.grd, .npy, .csv, or heightmap .png/.jpg.
+    """Load a DEM from .vrt, .tif/.tiff, .asc/.grd, .npy, .csv, or heightmap .png/.jpg.
 
     When downsample == 0 (default), automatically downsamples very large rasters
     (> max_grid_dim per side) so PyVista rendering and A* planning stay fast.
@@ -116,6 +221,13 @@ def load_dem(
     suffix = file_path.suffix.lower()
     detected_cell_size = cell_size
     detected_nodata = nodata
+
+    if suffix == ".vrt":
+        arr, vrt_cs, vrt_nd = _load_vrt_mosaic(file_path, downsample=downsample, max_grid_dim=max_grid_dim)
+        detected_cell_size = vrt_cs
+        detected_nodata = vrt_nd if nodata is None else nodata
+        arr = _clean_nodata(arr, nodata=detected_nodata) * z_scale
+        return DEMData(elevation=arr, cell_size=detected_cell_size, name=file_path.stem)
 
     if suffix == ".npy":
         arr = np.load(file_path)
@@ -147,8 +259,19 @@ def load_dem(
         if arr is None:
             from PIL import Image
 
-            img = Image.open(file_path)
-            arr = np.asarray(img, dtype=np.float64)
+            Image.MAX_IMAGE_PIXELS = None
+            with Image.open(file_path) as img:
+                # Resize large GeoTIFFs before converting to float64 to avoid huge RAM spikes
+                stride = downsample
+                if stride <= 0 and max(img.width, img.height) > max_grid_dim:
+                    stride = max(1, int(np.ceil(max(img.width, img.height) / max_grid_dim)))
+                if stride > 1:
+                    new_w = max(1, int(round(img.width / stride)))
+                    new_h = max(1, int(round(img.height / stride)))
+                    img = img.resize((new_w, new_h), resample=Image.NEAREST)
+                    detected_cell_size *= stride
+                    downsample = 1  # already downsampled
+                arr = np.asarray(img, dtype=np.float64)
             if arr.ndim == 3:
                 arr = arr[..., 0]
             arr = np.flipud(arr)
@@ -206,7 +329,7 @@ def list_custom_dems() -> list[dict]:
             seen_files.add(meta["filename"])
             entries.append({"name": key, "path": str(fpath), **meta})
 
-    # Also discover DEM files dropped directly into `dems/`
+    # Also discover DEM files dropped directly into `dems/` or immediate subdirectories (e.g. `dems/DEM-2/com_dem.vrt`)
     for fpath in sorted(DEM_LIBRARY_DIR.iterdir()):
         if (
             fpath.is_file()
@@ -223,6 +346,19 @@ def list_custom_dems() -> list[dict]:
                     "nodata": None,
                 }
             )
+        elif fpath.is_dir():
+            for sub in sorted(fpath.iterdir()):
+                if sub.is_file() and sub.suffix.lower() in {".vrt", ".tif", ".tiff", ".asc", ".npy"}:
+                    entries.append(
+                        {
+                            "name": f"{fpath.name}/{sub.stem}",
+                            "filename": f"{fpath.name}/{sub.name}",
+                            "path": str(sub),
+                            "cell_size": 1.0,
+                            "z_scale": 1.0,
+                            "nodata": None,
+                        }
+                    )
     return entries
 
 
@@ -271,19 +407,40 @@ def add_custom_dem(
 
 
 def resolve_dem_input(dem_arg: str) -> tuple[Path, dict]:
-    """Resolve `--dem` from either a file path or a saved name inside `dems/`."""
+    """Resolve `--dem` from a file path, a directory containing a .vrt/.tif, or a saved name in `dems/`."""
     candidate = Path(dem_arg).expanduser()
     if candidate.exists() and candidate.is_file():
         return candidate, {}
+    if candidate.exists() and candidate.is_dir():
+        for preferred in ("com_dem.vrt", "combined_dem.vrt"):
+            if (candidate / preferred).exists():
+                return candidate / preferred, {"name": candidate.name}
+        for ext in (".vrt", ".tif", ".tiff", ".asc", ".npy"):
+            matches = sorted(candidate.glob(f"*{ext}"))
+            if matches:
+                return matches[0], {"name": candidate.name}
 
-    # Check catalog or filename inside `dems/`
+    # Check catalog or filename inside `dems/` (including folder names like `DEM-2`)
     for entry in list_custom_dems():
-        if entry["name"].lower() == dem_arg.lower() or entry["filename"].lower() == dem_arg.lower():
+        if (
+            entry["name"].lower() == dem_arg.lower()
+            or entry["filename"].lower() == dem_arg.lower()
+            or Path(entry["path"]).stem.lower() == dem_arg.lower()
+        ):
             return Path(entry["path"]), entry
 
     direct_in_lib = DEM_LIBRARY_DIR / dem_arg
-    if direct_in_lib.exists() and direct_in_lib.is_file():
-        return direct_in_lib, {}
+    if direct_in_lib.exists():
+        if direct_in_lib.is_file():
+            return direct_in_lib, {}
+        if direct_in_lib.is_dir():
+            for preferred in ("com_dem.vrt", "combined_dem.vrt"):
+                if (direct_in_lib / preferred).exists():
+                    return direct_in_lib / preferred, {"name": direct_in_lib.name}
+            for ext in (".vrt", ".tif", ".tiff", ".asc", ".npy"):
+                matches = sorted(direct_in_lib.glob(f"*{ext}"))
+                if matches:
+                    return matches[0], {"name": direct_in_lib.name}
 
     available = [e["name"] for e in list_custom_dems()]
     hint = f" Available in dems/: {', '.join(available)}" if available else " (dems/ is currently empty — use --add-dem)"
