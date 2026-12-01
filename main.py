@@ -139,18 +139,18 @@ def _dem2_landmark_camera(analysis: TerrainAnalysis, z_exag: float) -> Optional[
 
 
 def _dem2_landmark_waypoints(dem: DEMData) -> list[tuple[int, int]]:
-    """Exact North-520k plateau -> around mini-butte -> saddle ramp -> upper mesa waypoints."""
+    """Exact North-520k upper mesa (START) -> saddle ramp -> around mini-butte -> foreground bench (GOAL)."""
     cs = dem.cell_size
     ctrl_xy = [
-        (6320.0, 8620.0),  # START: smooth green foreground bench behind yellow-tan dome
-        (6000.0, 8650.0),  # past front of small center cone
-        (5660.0, 8610.0),  # across open green bench
-        (5320.0, 8460.0),  # outer right sweep around twin-peaked mini-butte
-        (5450.0, 8180.0),  # sharp left hook behind mini-butte into saddle notch
-        (5390.0, 7900.0),  # climb straight up green ramp next to curved mesa cliff
-        (5140.0, 7680.0),  # bend right onto flat upper green mesa
+        (5120.0, 7180.0),  # START: upper flat green mesa
         (5020.0, 7420.0),  # gentle curve across upper plateau
-        (5120.0, 7180.0),  # GOAL on upper mesa
+        (5140.0, 7680.0),  # bend toward mesa rim ramp
+        (5390.0, 7900.0),  # descend green ramp next to curved mesa cliff
+        (5450.0, 8180.0),  # saddle notch behind twin-peaked mini-butte
+        (5320.0, 8460.0),  # outer right sweep around twin-peaked mini-butte
+        (5660.0, 8610.0),  # across open green bench
+        (6000.0, 8650.0),  # past front of small center cone
+        (6320.0, 8620.0),  # GOAL: smooth green foreground bench behind yellow-tan dome
     ]
     return [
         (
