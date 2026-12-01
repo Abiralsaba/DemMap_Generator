@@ -225,6 +225,116 @@ def _add_glowing_path(
     return actors
 
 
+def _make_map_pin_actors(
+    plotter: pv.Plotter,
+    x: float,
+    y: float,
+    z: float,
+    label: str = "GOAL",
+    scale: float = 1.15,
+    fill_rgb: tuple[float, float, float] = (0.94, 0.14, 0.22),
+) -> list:
+    """Create a crisp Google-Maps-style teardrop drop-pin (📍) anchored to 3D world (x, y, z).
+
+    The pointed tip touches the exact terrain point, always faces the camera, and stays
+    zoom-invariant in screen pixels at every zoom level.
+    """
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    from vtkmodules.vtkRenderingCore import vtkActor2D, vtkCoordinate, vtkPolyDataMapper2D, vtkTextActor
+
+    s = float(scale)
+    cy, r = 23.0 * s, 10.5 * s
+    angles = np.linspace(-np.radians(28), np.radians(208), 32)
+    outline: list[tuple[float, float]] = [(0.0, 0.0)]
+
+    p_end_r = (r * np.cos(angles[0]), cy + r * np.sin(angles[0]))
+    for t in np.linspace(0.15, 0.85, 6):
+        bx = (1 - t) ** 2 * 0.0 + 2 * (1 - t) * t * (r * 0.45) + t**2 * p_end_r[0]
+        by = (1 - t) ** 2 * 0.0 + 2 * (1 - t) * t * (cy * 0.35) + t**2 * p_end_r[1]
+        outline.append((bx, by))
+    for a in angles:
+        outline.append((r * np.cos(a), cy + r * np.sin(a)))
+    p_start_l = (r * np.cos(angles[-1]), cy + r * np.sin(angles[-1]))
+    for t in np.linspace(0.15, 0.85, 6):
+        bx = (1 - t) ** 2 * p_start_l[0] + 2 * (1 - t) * t * (-r * 0.45) + t**2 * 0.0
+        by = (1 - t) ** 2 * p_start_l[1] + 2 * (1 - t) * t * (cy * 0.35) + t**2 * 0.0
+        outline.append((bx, by))
+
+    def _poly_actor(pts_2d: list[tuple[float, float]], rgb: tuple[float, float, float], is_line: bool = False, lw: float = 1.6, opacity: float = 1.0, center_pt: tuple[float, float] = (0.0, cy)) -> vtkActor2D:
+        pts = vtkPoints()
+        for px, py in pts_2d:
+            pts.InsertNextPoint(px, py, 0.0)
+        cells = vtkCellArray()
+        if is_line:
+            cells.InsertNextCell(len(pts_2d) + 1)
+            for i in range(len(pts_2d)):
+                cells.InsertCellPoint(i)
+            cells.InsertCellPoint(0)
+        else:
+            c_idx = pts.InsertNextPoint(center_pt[0], center_pt[1], 0.0)
+            n = len(pts_2d)
+            for i in range(n):
+                cells.InsertNextCell(3)
+                cells.InsertCellPoint(c_idx)
+                cells.InsertCellPoint(i)
+                cells.InsertCellPoint((i + 1) % n)
+        pd = vtkPolyData()
+        pd.SetPoints(pts)
+        if is_line:
+            pd.SetLines(cells)
+        else:
+            pd.SetPolys(cells)
+        mapper = vtkPolyDataMapper2D()
+        mapper.SetInputData(pd)
+        act = vtkActor2D()
+        act.SetMapper(mapper)
+        act.GetPositionCoordinate().SetCoordinateSystemToWorld()
+        act.GetPositionCoordinate().SetValue(x, y, z)
+        act.GetProperty().SetColor(*rgb)
+        act.GetProperty().SetOpacity(opacity)
+        if is_line:
+            act.GetProperty().SetLineWidth(lw)
+        return act
+
+    sh_ang = np.linspace(0.0, 2.0 * np.pi, 20, endpoint=False)
+    sh_pts = [(5.5 * s * np.cos(a), 2.2 * s * np.sin(a)) for a in sh_ang]
+    hole_ang = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+    hole_pts = [(4.2 * s * np.cos(a), cy + 4.2 * s * np.sin(a)) for a in hole_ang]
+
+    ren = plotter.renderer
+    actors: list = [
+        _poly_actor(sh_pts, (0.04, 0.06, 0.10), opacity=0.45, center_pt=(0.0, 0.0)),
+        _poly_actor(outline, fill_rgb, opacity=1.0),
+        _poly_actor(outline, (0.55, 0.04, 0.10), is_line=True, lw=1.6),
+        _poly_actor(hole_pts, (1.0, 1.0, 1.0), opacity=1.0),
+    ]
+
+    if label:
+        world_ref = vtkCoordinate()
+        world_ref.SetCoordinateSystemToWorld()
+        world_ref.SetValue(x, y, z)
+        ta = vtkTextActor()
+        ta.SetInput(f" {label} ")
+        ta.GetPositionCoordinate().SetReferenceCoordinate(world_ref)
+        ta.GetPositionCoordinate().SetCoordinateSystemToDisplay()
+        ta.GetPositionCoordinate().SetValue(0.0, (cy + r + 8.0 * s))
+        tp = ta.GetTextProperty()
+        tp.SetFontFamilyToArial()
+        tp.SetFontSize(11)
+        tp.SetBold(1)
+        tp.SetColor(1.0, 1.0, 1.0)
+        tp.SetBackgroundColor(0.07, 0.09, 0.15)
+        tp.SetBackgroundOpacity(0.84)
+        tp.SetJustificationToCentered()
+        tp.SetVerticalJustificationToBottom()
+        actors.append(ta)
+
+    for act in actors:
+        ren.AddViewProp(act)
+    return actors
+
+
 def _add_pin_marker(
     plotter: pv.Plotter,
     analysis: TerrainAnalysis,
@@ -236,19 +346,29 @@ def _add_pin_marker(
     color: str,
     scale_mult: float = 1.0,
     top_down_2d: bool = False,
-) -> list[pv.Actor]:
-    """Place a small zoom-invariant 3D glossy marker sphere + label right on the route endpoint."""
+) -> list:
+    """Place a sleek map drop-pin icon for GOAL, or a small glossy sphere + label for START/WPs."""
     z_ref = _z_ref_of(analysis)
     span = _dem_span(analysis)
     z_ground = float(_display_z(z_raw, z_ref, z_exaggeration))
-    z_pos = z_ground + max(0.55, span * 0.0022)
-    lbl_lift = max(0.75, span * 0.0045)
+    z_pos = z_ground + max(0.45, span * 0.0018)
 
+    if label.upper() == "GOAL":
+        return _make_map_pin_actors(
+            plotter,
+            x,
+            y,
+            z_pos,
+            label=label,
+            scale=1.12 * scale_mult,
+            fill_rgb=(0.94, 0.14, 0.22),
+        )
+
+    lbl_lift = max(0.75, span * 0.0045)
     pt_cloud = pv.PolyData(np.asarray([[x, y, z_pos]], dtype=np.float64))
     pt_size = float(np.clip(round(14.0 * scale_mult), 10, 18))
 
-    actors: list[pv.Actor] = []
-    # Single sleek glossy colored sphere (screen-space size -> stays small and crisp at every zoom!)
+    actors: list = []
     a_dot = plotter.add_mesh(
         pt_cloud,
         color=color,
@@ -457,6 +577,55 @@ def render_3d_pyvista_image(
     return out_path
 
 
+def _matplotlib_map_pin_path() -> matplotlib.path.Path:
+    """Build a Matplotlib marker Path shaped like a classic map drop-pin with tip at (0, 0)."""
+    from matplotlib.path import Path as MplPath
+
+    cy, r = 1.65, 0.78
+    angles = np.linspace(-np.radians(28), np.radians(208), 28)
+    pts = [(0.0, 0.0)]
+    p_r = (r * np.cos(angles[0]), cy + r * np.sin(angles[0]))
+    for t in np.linspace(0.2, 0.8, 5):
+        pts.append((2 * (1 - t) * t * (r * 0.42) + t**2 * p_r[0], 2 * (1 - t) * t * (cy * 0.35) + t**2 * p_r[1]))
+    for a in angles:
+        pts.append((r * np.cos(a), cy + r * np.sin(a)))
+    p_l = (r * np.cos(angles[-1]), cy + r * np.sin(angles[-1]))
+    for t in np.linspace(0.2, 0.8, 5):
+        pts.append(((1 - t) ** 2 * p_l[0] + 2 * (1 - t) * t * (-r * 0.42), (1 - t) ** 2 * p_l[1] + 2 * (1 - t) * t * (cy * 0.35)))
+    pts.append((0.0, 0.0))
+    return MplPath(np.asarray(pts, dtype=np.float64))
+
+
+def _draw_2d_goal_pin(ax: plt.Axes, x: float, y: float, size: float = 280.0, label: str = "GOAL", fontsize: float = 9.5) -> None:
+    """Draw a Google-Maps-style red teardrop drop-pin with white inner dot on a 2D Matplotlib axes."""
+    pin_marker = _matplotlib_map_pin_path()
+    # Shift teardrop upward slightly so the pointed tip touches (x, y) cleanly
+    tip_shift_pt = 8.0 if size >= 240 else 6.5
+    head_shift_pt = 10.5 if size >= 240 else 8.5
+    pin_trans = ax.transData + matplotlib.transforms.ScaledTranslation(0, tip_shift_pt / 72.0, ax.figure.dpi_scale_trans)
+    dot_trans = ax.transData + matplotlib.transforms.ScaledTranslation(0, head_shift_pt / 72.0, ax.figure.dpi_scale_trans)
+
+    ax.scatter([x], [y], s=size, marker=pin_marker, facecolor="#f02438", edgecolor="#6e0a14", linewidth=1.3, zorder=7, transform=pin_trans)
+    ax.scatter([x], [y], s=size * 0.085, marker="o", facecolor="#ffffff", edgecolor="none", zorder=8, transform=dot_trans)
+
+    ymin, ymax = ax.get_ylim()
+    near_top = (ymax > ymin) and ((y - ymin) / (ymax - ymin) > 0.86)
+    lbl_offset = (10, -4) if near_top else (0, 20 if size >= 240 else 17)
+    lbl_ha = "left" if near_top else "center"
+    txt = ax.annotate(
+        label,
+        (x, y),
+        xytext=lbl_offset,
+        textcoords="offset points",
+        ha=lbl_ha,
+        color="#ffffff",
+        fontsize=fontsize,
+        fontweight="bold",
+        zorder=9,
+    )
+    txt.set_path_effects([pe.withStroke(linewidth=2.6, foreground="#0d1117")])
+
+
 def render_2d_dem_path_chain(
     analysis: TerrainAnalysis,
     path_chain: PathChain,
@@ -502,10 +671,11 @@ def render_2d_dem_path_chain(
 
     markers = path_chain.waypoints if show_waypoints else [path_chain.waypoints[0], path_chain.waypoints[-1]]
     for wp in markers:
+        if wp.index == len(path_chain.waypoints) - 1:
+            _draw_2d_goal_pin(ax, wp.x, wp.y, size=320.0, label=wp.label, fontsize=9.5)
+            continue
         if wp.index == 0:
             fc, ec, size, offset = "#00e676", "#052e16", 130, (-18, 10)
-        elif wp.index == len(path_chain.waypoints) - 1:
-            fc, ec, size, offset = "#ff1744", "#450a0a", 130, (-22, 10)
         else:
             fc, ec, size, offset = "#ffffff", "#b91c1c", 70, (6, 6)
 
@@ -628,10 +798,11 @@ def render_combined_dashboard(
     ax_2d.plot(px, py, color="#ffef3b", linewidth=1.9, alpha=1.00, solid_capstyle="round")
 
     for wp in (path_chain.waypoints[0], path_chain.waypoints[-1]):
-        fc = "#00e676" if wp.index == 0 else "#ff1744"
-        offset = (-18, 8) if wp.index == 0 else (-20, 8)
-        ax_2d.scatter([wp.x], [wp.y], s=95, facecolor=fc, edgecolor="#090d16", linewidth=1.5, zorder=6)
-        t = ax_2d.annotate(wp.label, (wp.x, wp.y), xytext=offset, textcoords="offset points", color="#ffffff", fontsize=8.5, fontweight="bold", zorder=7)
+        if wp.index == len(path_chain.waypoints) - 1:
+            _draw_2d_goal_pin(ax_2d, wp.x, wp.y, size=240.0, label=wp.label, fontsize=8.5)
+            continue
+        ax_2d.scatter([wp.x], [wp.y], s=95, facecolor="#00e676", edgecolor="#090d16", linewidth=1.5, zorder=6)
+        t = ax_2d.annotate(wp.label, (wp.x, wp.y), xytext=(-18, 8), textcoords="offset points", color="#ffffff", fontsize=8.5, fontweight="bold", zorder=7)
         t.set_path_effects([pe.withStroke(linewidth=2.4, foreground="#090d16")])
 
     ax_2d.set_title("Top-View 2D DEM & Route (START -> GOAL)", color="#93c5fd", fontsize=11.5, fontweight="bold", pad=6)
