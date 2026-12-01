@@ -37,6 +37,7 @@ from dem_loader import (
 )
 from path_planner import (
     PathChain,
+    astar_chain,
     astar_plan,
     build_custom_drawn_path,
     build_path_chain,
@@ -73,7 +74,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--nodata", type=float, default=None, help="Optional NoData sentinel value for custom DEM.")
     parser.add_argument("--downsample", type=int, default=0, help="Downsample stride (0 = auto for >420px rasters).")
     parser.add_argument("--z-scale", type=float, default=1.0, help="Multiply raw DEM elevations by this factor (default: 1.0).")
-    parser.add_argument("--z-exag", type=float, default=1.0, help="Visual vertical exaggeration in 3D PyVista (default: 1.0 = true 1:1 scale).")
+    parser.add_argument("--z-exag", type=float, default=None, help="Visual vertical exaggeration in 3D PyVista (default: 6.0 for DEM-2, 1.4 for synthetic).")
     parser.add_argument("--cmap", type=str, choices=["terrain", "mars"], default="terrain", help="Terrain elevation colormap (default: terrain).")
     parser.add_argument("--show-obstacles", action="store_true", help="Overlay semi-transparent red hazard masks in 3D.")
     parser.add_argument("--show-waypoints", action="store_true", help="Show intermediate WP 1..N markers instead of START/GOAL only.")
@@ -117,29 +118,47 @@ def _print_dem_library() -> None:
     print("\nRun any saved DEM with:  python3 main.py --dem <name>")
 
 
+def _default_z_exag(dem: DEMData, requested: Optional[float]) -> float:
+    """Use 6.0x dramatic relief for DEM-2 (matching the reference 3D map) unless overridden."""
+    if requested is not None:
+        return float(requested)
+    if "DEM-2" in dem.name:
+        return 6.0
+    return 1.4
+
+
 def _dem2_landmark_camera(analysis: TerrainAnalysis, z_exag: float) -> Optional[list]:
-    """Return the NE->SW camera framing the exact North-520k plateau->saddle->mesa landmark on DEM-2."""
+    """Return the exact NE->SW camera framing the North-520k plateau->saddle->mesa landmark on DEM-2."""
     if "DEM-2" not in analysis.dem.name:
         return None
     z_ref = float(np.nanmedian(analysis.dem.elevation))
     cam_dz = 920.0 if z_exag >= 3.0 else 660.0
-    focal = (5620.0, 8220.0, z_ref + (35.0 if z_exag >= 3.0 else 0.0))
-    pos = (6820.0, 9780.0, z_ref + cam_dz)
+    focal = (5740.0, 8240.0, z_ref + (45.0 if z_exag >= 3.0 else 0.0))
+    pos = (6820.0, 9620.0, z_ref + cam_dz)
     return [pos, focal, (0.0, 0.0, 1.0)]
 
 
-def _dem2_landmark_endpoints(dem: DEMData) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Map the exact North-520k plateau START (x=6180m, y=8740m) -> mesa GOAL (x=4920m, y=7520m) to grid cells."""
+def _dem2_landmark_waypoints(dem: DEMData) -> list[tuple[int, int]]:
+    """Exact North-520k plateau -> around mini-butte -> saddle ramp -> upper mesa waypoints."""
     cs = dem.cell_size
-    start_rc = (
-        int(np.clip(round(8740.0 / cs), 0, dem.ny - 1)),
-        int(np.clip(round(6180.0 / cs), 0, dem.nx - 1)),
-    )
-    goal_rc = (
-        int(np.clip(round(7520.0 / cs), 0, dem.ny - 1)),
-        int(np.clip(round(4920.0 / cs), 0, dem.nx - 1)),
-    )
-    return start_rc, goal_rc
+    ctrl_xy = [
+        (6320.0, 8620.0),  # START: smooth green foreground bench behind yellow-tan dome
+        (6000.0, 8650.0),  # past front of small center cone
+        (5660.0, 8610.0),  # across open green bench
+        (5320.0, 8460.0),  # outer right sweep around twin-peaked mini-butte
+        (5450.0, 8180.0),  # sharp left hook behind mini-butte into saddle notch
+        (5390.0, 7900.0),  # climb straight up green ramp next to curved mesa cliff
+        (5140.0, 7680.0),  # bend right onto flat upper green mesa
+        (5020.0, 7420.0),  # gentle curve across upper plateau
+        (5120.0, 7180.0),  # GOAL on upper mesa
+    ]
+    return [
+        (
+            int(np.clip(round(y / cs), 0, dem.ny - 1)),
+            int(np.clip(round(x / cs), 0, dem.nx - 1)),
+        )
+        for x, y in ctrl_xy
+    ]
 
 
 def run_pipeline(
@@ -170,17 +189,19 @@ def run_pipeline(
     obs_pct = 100.0 * float(analysis.obstacle_mask.mean())
     print(f"      Detected {obs_pct:.1f}% non-traversable obstacle area (max terrain slope: {np.nanmax(analysis.slope_deg):.1f} deg)")
 
-    if custom_start is None or custom_goal is None:
-        if "DEM-2" in dem.name:
-            auto_start, auto_goal = _dem2_landmark_endpoints(dem)
-        else:
-            auto_start, auto_goal = pick_default_start_goal(analysis)
-        start_rc = custom_start if custom_start is not None else auto_start
-        goal_rc = custom_goal if custom_goal is not None else auto_goal
+    if custom_start is None and custom_goal is None and "DEM-2" in dem.name:
+        guide_wps = _dem2_landmark_waypoints(dem)
+        print(f"[3/5] Planning exact landmark A* route {guide_wps[0]} -> {guide_wps[-1]} ({len(guide_wps)} guide points) ...")
+        grid_path = astar_chain(analysis, guide_wps)
     else:
-        start_rc, goal_rc = custom_start, custom_goal
-    print(f"[3/5] Planning traversable route via A* from {start_rc} -> {goal_rc} ...")
-    grid_path = astar_plan(analysis, start_rc=start_rc, goal_rc=goal_rc)
+        if custom_start is None or custom_goal is None:
+            auto_start, auto_goal = pick_default_start_goal(analysis)
+            start_rc = custom_start if custom_start is not None else auto_start
+            goal_rc = custom_goal if custom_goal is not None else auto_goal
+        else:
+            start_rc, goal_rc = custom_start, custom_goal
+        print(f"[3/5] Planning traversable route via A* from {start_rc} -> {goal_rc} ...")
+        grid_path = astar_plan(analysis, start_rc=start_rc, goal_rc=goal_rc)
     print(f"      Raw A* grid path: {len(grid_path)} cells")
 
     print("[4/5] Building smooth terrain-draped route & Path Chain waypoints ...")
@@ -193,7 +214,7 @@ def run_pipeline(
         f"Max slope: {path_chain.max_path_slope_deg:.1f} deg"
     )
 
-    z_exag = float(args.z_exag)
+    z_exag = _default_z_exag(dem, args.z_exag)
     cam_pos = _dem2_landmark_camera(analysis, z_exag)
     scale_label = "true 1:1 scale" if abs(z_exag - 1.0) < 1e-3 else f"{z_exag:.1f}x relief"
 
@@ -316,11 +337,11 @@ def main() -> None:
     start_rc = tuple(args.start) if args.start else None
     goal_rc = tuple(args.goal) if args.goal else None
     analysis, path_chain = run_pipeline(dem, args, out_dir, custom_start=start_rc, custom_goal=goal_rc)
-    z_exag_live = float(args.z_exag)
+    z_exag_live = _default_z_exag(dem, args.z_exag)
 
     if not args.offscreen:
         def _export_current_route(cur_analysis: TerrainAnalysis, cur_chain: PathChain) -> None:
-            cur_z_exag = float(args.z_exag)
+            cur_z_exag = _default_z_exag(cur_analysis.dem, args.z_exag)
             json_p, csv_p = export_path_chain(cur_chain, out_dir)
             img_2d = render_2d_dem_path_chain(
                 cur_analysis,
