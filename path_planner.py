@@ -224,6 +224,28 @@ def astar_plan(
     )
 
 
+def astar_chain(
+    analysis: TerrainAnalysis,
+    waypoint_rcs: list[tuple[int, int]],
+    allow_soft_fallback: bool = True,
+) -> np.ndarray:
+    """Plan a continuous A* grid path sequentially through an ordered list of (row, col) waypoints."""
+    if len(waypoint_rcs) < 2:
+        raise ValueError("astar_chain requires at least 2 (row, col) waypoints.")
+    segments: list[np.ndarray] = []
+    for i in range(len(waypoint_rcs) - 1):
+        seg = astar_plan(
+            analysis,
+            start_rc=waypoint_rcs[i],
+            goal_rc=waypoint_rcs[i + 1],
+            allow_soft_fallback=allow_soft_fallback,
+        )
+        if i > 0:
+            seg = seg[1:]
+        segments.append(seg)
+    return np.vstack(segments)
+
+
 def _segment_clear(blocked: np.ndarray, p0: np.ndarray, p1: np.ndarray) -> bool:
     """Verify straight line between two (row, col) cells stays obstacle-free."""
     steps = int(max(abs(p1[0] - p0[0]), abs(p1[1] - p0[1])) * 2) + 1
