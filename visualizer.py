@@ -599,14 +599,14 @@ def _matplotlib_map_pin_path() -> matplotlib.path.Path:
 def _draw_2d_goal_pin(ax: plt.Axes, x: float, y: float, size: float = 280.0, label: str = "GOAL", fontsize: float = 9.5) -> None:
     """Draw a Google-Maps-style red teardrop drop-pin with white inner dot on a 2D Matplotlib axes."""
     pin_marker = _matplotlib_map_pin_path()
-    # Shift teardrop upward slightly so the pointed tip touches (x, y) cleanly
-    tip_shift_pt = 8.0 if size >= 240 else 6.5
-    head_shift_pt = 10.5 if size >= 240 else 8.5
+    # Shift teardrop upward so the pointed tip touches (x, y) cleanly without clipping near top edge
+    tip_shift_pt = 6.5 if size >= 240 else 5.2
+    head_shift_pt = 8.8 if size >= 240 else 7.0
     pin_trans = ax.transData + matplotlib.transforms.ScaledTranslation(0, tip_shift_pt / 72.0, ax.figure.dpi_scale_trans)
     dot_trans = ax.transData + matplotlib.transforms.ScaledTranslation(0, head_shift_pt / 72.0, ax.figure.dpi_scale_trans)
 
-    ax.scatter([x], [y], s=size, marker=pin_marker, facecolor="#f02438", edgecolor="#6e0a14", linewidth=1.3, zorder=7, transform=pin_trans)
-    ax.scatter([x], [y], s=size * 0.085, marker="o", facecolor="#ffffff", edgecolor="none", zorder=8, transform=dot_trans)
+    ax.scatter([x], [y], s=size, marker=pin_marker, facecolor="#f02438", edgecolor="#6e0a14", linewidth=1.3, zorder=7, clip_on=False, transform=pin_trans)
+    ax.scatter([x], [y], s=size * 0.085, marker="o", facecolor="#ffffff", edgecolor="none", zorder=8, clip_on=False, transform=dot_trans)
 
     ymin, ymax = ax.get_ylim()
     near_top = (ymax > ymin) and ((y - ymin) / (ymax - ymin) > 0.86)
